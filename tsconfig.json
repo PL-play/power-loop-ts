@@ -19,6 +19,6 @@
     "outDir": "dist",
     "rootDir": "."
   },
-  "include": ["src/**/*.ts", "bin/**/*.ts", "tests/**/*.ts", "examples/**/*.ts"],
+  "include": ["src/**/*.ts", "bin/**/*.ts", "tests/**/*.ts", "examples/**/*.ts", "bench/**/*.ts"],
   "exclude": ["node_modules", "dist", "spec"]
 }

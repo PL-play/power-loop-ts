@@ -57,9 +57,11 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "lint": "biome check src bin tests examples",
+    "lint": "biome check src bin tests examples bench",
     "test": "vitest run",
     "test:real": "POWER_LOOP_RUN_REAL=1 vitest run tests/real",
+    "bench": "tsx bench/sql_budget_and_throughput.ts",
+    "bench:smoke": "tsx bench/sql_budget_and_throughput.ts --smoke",
     "prepublishOnly": "pnpm run lint && pnpm run typecheck && pnpm run build"
   },
   "dependencies": {

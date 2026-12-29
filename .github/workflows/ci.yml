@@ -65,13 +65,15 @@ jobs:
       - name: Unit, Conformance & SQL Budget Tests
         run: pnpm test
 
-      - name: Run Offline Examples
+      - name: Run Offline Examples & SQL Budget Benchmark Smoke
         run: |
           pnpm exec tsx examples/01-hello-durable-agent.ts
           pnpm exec tsx examples/02-crash-and-lease-takeover.ts
           pnpm exec tsx examples/03-subagents-and-timers.ts
           pnpm exec tsx examples/04-yaml-workflow-resume.ts
           pnpm exec tsx examples/05-ts-python-shared-sqlite.ts
+          pnpm exec tsx examples/06-python-crash-ts-takeover.ts
+          pnpm run bench:smoke
 
       - name: Pack & Fresh Tarball Install Smoke Test
         run: |

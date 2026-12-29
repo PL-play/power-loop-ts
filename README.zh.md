@@ -307,8 +307,8 @@ TypeScript 与 Python SDK 完整实现同一套 Schema 18 DDL、Protocol 43 Unic
 | 仓库 | 版本 | 角色与状态 |
 |---|---|---|
 | **[`PL-play/power-loop-ts`](https://github.com/PL-play/power-loop-ts)**（`@power-loop/sdk`） | **`v2.0.4`** | **旗舰主推 SDK** —— 活跃迭代的 TypeScript 原生内核（Node.js `>= 22`，零原生编译） |
-| [`PL-play/power-loop`](https://github.com/PL-play/power-loop)（`power-loop`） | `v14.14.4` | Python 参考实现 SDK —— 与 TS 100% 同库实时互操作 |
-| [`PL-play/power-loop-spec`](https://github.com/PL-play/power-loop-spec) | `v18.43.0` | 语言无关 Schema 18 + Protocol 43 规范、三方言 DDL、一致性向量与黑盒互操作测试框架 |
+| [`PL-play/power-loop`](https://github.com/PL-play/power-loop)（`power-loop`） | `14.17.x` | Python 参考实现 SDK —— 与 TS 100% 同库实时互操作 |
+| [`PL-play/power-loop-spec`](https://github.com/PL-play/power-loop-spec) | `Schema 18 · Protocol 43` | 语言无关 Schema 18 + Protocol 43 规范、三方言 DDL、一致性向量与黑盒互操作测试框架 |
 
 ---
 
@@ -333,10 +333,16 @@ pnpm test
 pnpm run test:real
 ```
 
-直接运行示例：
+直接运行离线示例或可复现的 SQL 预算与持久化吞吐基准：
 
 ```bash
 pnpm exec tsx examples/01-hello-durable-agent.ts
+
+# 真实 OS SIGKILL 杀掉 Python Worker -> TypeScript 接管 owner_epoch + 只读 inspect 演示
+pnpm exec tsx examples/06-python-crash-ts-takeover.ts
+
+# 可复现 SQL 语句预算与 SQLite WAL 持久化吞吐基准（输出 Markdown 表格，支持 --json）
+pnpm run bench
 ```
 
 ---

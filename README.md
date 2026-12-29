@@ -389,10 +389,16 @@ pnpm test
 pnpm run test:real
 ```
 
-Run any example directly with `tsx`:
+Run any example or the reproducible SQL budget & durable throughput benchmark directly:
 
 ```bash
 pnpm exec tsx examples/01-hello-durable-agent.ts
+
+# Real OS SIGKILL of a Python worker -> TypeScript owner_epoch takeover + read-only inspect
+pnpm exec tsx examples/06-python-crash-ts-takeover.ts
+
+# Reproducible SQL statement budget & SQLite WAL throughput benchmark (Markdown or --json)
+pnpm run bench
 ```
 
 ---
