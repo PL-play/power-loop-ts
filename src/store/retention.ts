@@ -504,7 +504,12 @@ export async function purgeExpired(
       // Long-lived open/suspended sessions: safely purge already-compacted cold raw messages
       // strictly below last_compact_seq and older than cutoff.messages.
       const lastCompactSeq = asInt(state.last_compact_seq, 0);
-      if (remaining > 0 && (lc === "open" || lc === "suspended") && wanted.has("messages") && lastCompactSeq > 0) {
+      if (
+        remaining > 0 &&
+        (lc === "open" || lc === "suspended") &&
+        wanted.has("messages") &&
+        lastCompactSeq > 0
+      ) {
         const count = await deleteBatch(
           tx,
           store.t.messages,
