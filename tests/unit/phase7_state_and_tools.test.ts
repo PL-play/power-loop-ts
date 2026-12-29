@@ -333,7 +333,10 @@ describe("Phase 7: Durable Timers, Notes/Memory, Todos/Board, Recall, Background
       expect(finishedUnknown?.last_fired_at).toBeNull();
 
       // Prune terminal timers (fired, cancelled, unknown)
-      const pruned = await store.pruneTimers(sid, { olderThanMs: 0 });
+      const pruned = await store.pruneTimers(sid, {
+        olderThanMs: 0,
+        nowMs: Math.max(Date.now(), finishedUnknown?.updated_at ?? 0) + 1000,
+      });
       expect(pruned).toBeGreaterThanOrEqual(3);
       expect(await store.getTimer(sid, tUnknown.timer_id)).toBeNull();
     });
