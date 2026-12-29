@@ -501,6 +501,22 @@ export async function purgeExpired(
       }
 
       const lc = String(state.lifecycle);
+      // Long-lived open/suspended sessions: safely purge already-compacted cold raw messages
+      // strictly below last_compact_seq and older than cutoff.messages.
+      const lastCompactSeq = asInt(state.last_compact_seq, 0);
+      if (remaining > 0 && (lc === "open" || lc === "suspended") && wanted.has("messages") && lastCompactSeq > 0) {
+        const count = await deleteBatch(
+          tx,
+          store.t.messages,
+          ["id"],
+          "session_id=? AND seq<=? AND created_at<?",
+          [sid, lastCompactSeq, cutoff.messages],
+          remaining,
+        );
+        if (count > 0) counts.messages = (counts.messages ?? 0) + count;
+        remaining -= count;
+      }
+
       if (remaining > 0 && lc !== "open" && lc !== "suspended") {
         const anyInbox = await tx.fetchone(
           `SELECT id FROM ${store.t.follow_up_queue} WHERE session_id=? LIMIT 1`,

@@ -1608,15 +1608,17 @@ export class RuntimeInputStore {
       }
 
       const sendIndex = asInt(srow.send_index);
-      const seqStats = await tx.fetchone(
-        `SELECT COALESCE(MAX(seq), 0) AS max_seq, ` +
-          "SUM(CASE WHEN send_index=? AND role='assistant' THEN 1 ELSE 0 END) AS asst_cnt " +
-          `FROM ${this.m} WHERE session_id=?`,
-        [sendIndex, target.session_id],
+      const maxSeqRow = await tx.fetchone(
+        `SELECT seq AS max_seq FROM ${this.m} WHERE session_id=? ORDER BY seq DESC LIMIT 1`,
+        [target.session_id],
       );
-      const maxSeq = asInt(seqStats?.max_seq, 0);
+      const asstRow = await tx.fetchone(
+        `SELECT 1 AS ok FROM ${this.m} WHERE session_id=? AND send_index=? AND role='assistant' LIMIT 1`,
+        [target.session_id, sendIndex],
+      );
+      const maxSeq = asInt(maxSeqRow?.max_seq, 0);
       const safeNextSeq = Math.max(asInt(srow.next_seq), maxSeq + 1);
-      const hasAssistant = asInt(seqStats?.asst_cnt, 0) > 0;
+      const hasAssistant = asstRow !== null;
 
       const newEpoch = curEpoch + 1;
       await tx.execute(

@@ -555,8 +555,15 @@ export class SessionStore {
     const params: (string | number)[] = [sessionId];
     let where = "session_id=?";
     if (before !== null) {
-      where += " AND send_index<?";
-      params.push(before);
+      where +=
+        ` AND send_index<? AND send_index>=COALESCE(` +
+        `(SELECT MAX(send_index) FROM ${this.t.project_messages} WHERE session_id=? AND kind='compact' AND send_index<?),0)`;
+      params.push(before, sessionId, before);
+    } else {
+      where +=
+        ` AND send_index>=COALESCE(` +
+        `(SELECT MAX(send_index) FROM ${this.t.project_messages} WHERE session_id=? AND kind='compact'),0)`;
+      params.push(sessionId);
     }
     const limitSql = options.limit != null ? ` LIMIT ${Math.max(1, Math.trunc(options.limit))}` : "";
     const rows = await reader.fetchall(
