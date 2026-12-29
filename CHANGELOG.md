@@ -5,6 +5,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+- Read-only operational CLI `power-loop inspect` (`bin/power-loop`) for inspecting SQLite / PostgreSQL 16 / MySQL 8.4 session trees, leases, timers, pending inbox items, and per-session details (`--json`, strictly `schema: "verify"`).
+- Real PostgreSQL 16 & MySQL 8.4 CI job (`db-conformance`) in GitHub Actions with live TS ↔ Python interop.
+- Tag-triggered release workflow (`.github/workflows/release.yml`) with npm OIDC Trusted Publishing / provenance, clean tarball SDK+CLI smoke tests, SHA256 checksums, and automated GitHub Releases (see `RELEASING.md`).
+
 ### Changed
 - Read `VERSION` directly from `package.json` as single source of truth to prevent version constant drift.
 - Repository hygiene cleanup: removed internal design numbering from public tool descriptions, docs, and changelog.

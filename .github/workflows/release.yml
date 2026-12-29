@@ -1,0 +1,254 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-and-pack:
+    name: Validate, Test & Pack Tarball
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Verify version & tag metadata
+        id: meta
+        run: |
+          node --input-type=module - <<'JS'
+          import { appendFileSync, readFileSync } from "node:fs";
+
+          const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+          const pkgVersion = String(pkg.version ?? "");
+          if (!pkgVersion) {
+            console.error("Missing version in package.json");
+            process.exit(1);
+          }
+
+          const ref = process.env.GITHUB_REF ?? "";
+          let tag = `v${pkgVersion}`;
+          let shouldPublish = "false";
+
+          if (ref.startsWith("refs/tags/")) {
+            tag = ref.slice("refs/tags/".length);
+            const tagVersion = tag.replace(/^v/, "");
+            if (tagVersion !== pkgVersion) {
+              console.error(
+                `Tag/version mismatch: git tag ${JSON.stringify(tag)} (${tagVersion}) != package.json version (${pkgVersion})`,
+              );
+              process.exit(1);
+            }
+            shouldPublish = "true";
+          }
+
+          const isPrerelease = pkgVersion.includes("-") ? "true" : "false";
+          const out = process.env.GITHUB_OUTPUT;
+          appendFileSync(
+            out,
+            [
+              `version=${pkgVersion}`,
+              `tag=${tag}`,
+              `is_prerelease=${isPrerelease}`,
+              `should_publish=${shouldPublish}`,
+              "",
+            ].join("\n"),
+          );
+
+          const mode = shouldPublish === "true" ? "release" : "dry-run";
+          console.log(`mode=${mode} version=${pkgVersion} tag=${tag} prerelease=${isPrerelease}`);
+          JS
+
+      - name: Setup Python & install power-loop for live TS <-> Python interop tests
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Python power-loop SDK
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install 'power-loop[workflow]'
+          echo "POWER_LOOP_PY_BIN=$(which python)" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint, Typecheck, Build & Test
+        run: |
+          pnpm run lint
+          pnpm run typecheck
+          pnpm run build
+          pnpm test
+
+      - name: Pack tarball & generate SHA256SUMS
+        run: |
+          rm -rf dist-release
+          mkdir -p dist-release
+          npm pack --pack-destination dist-release
+          (cd dist-release && sha256sum *.tgz > SHA256SUMS.txt)
+          cat dist-release/SHA256SUMS.txt
+
+      - name: Smoke-test fresh tarball install (SDK + CLI)
+        run: |
+          TMPDIR=$(mktemp -d)
+          trap 'rm -rf "$TMPDIR"' EXIT
+          TGZ=$(ls "$PWD"/dist-release/*.tgz | head -n 1)
+          cd "$TMPDIR"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$TGZ"
+          ./node_modules/.bin/power-loop --help >/dev/null
+          ./node_modules/.bin/power-loop inspect --help >/dev/null
+          node --input-type=module -e '
+            import {
+              VERSION,
+              StatefulAgentLoop,
+              EchoLLMService,
+              WorkflowSpec,
+            } from "@power-loop/sdk";
+            const loop = new StatefulAgentLoop({
+              dsn: ":memory:",
+              llm: new EchoLLMService({ prefix: "OK:" }),
+            });
+            const turn = await loop.send("release-smoke");
+            if (turn.status !== "completed" || !turn.finalText.includes("release-smoke")) {
+              throw new Error("Unexpected turn: " + JSON.stringify(turn));
+            }
+            await loop.close();
+            const spec = WorkflowSpec.fromYaml("name: smoke\njobs:\n  a:\n    prompt: hi\n");
+            if (spec.name !== "smoke") throw new Error("Unexpected workflow: " + spec.name);
+            console.log("TARBALL_SMOKE_OK", VERSION, turn.status);
+          '
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          node --input-type=module - <<'JS'
+          import { readFileSync, writeFileSync } from "node:fs";
+
+          const ver = process.env.RELEASE_VERSION ?? "";
+          const changelog = readFileSync("CHANGELOG.md", "utf8");
+          const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const re = new RegExp(`^## \\[${escaped}\\][^\\n]*\\n([\\s\\S]*?)(?=^## \\[|$)`, "m");
+          const match = changelog.match(re);
+          const notes = match ? match[1].trim() : "";
+          writeFileSync("dist-release/release-notes.md", notes, "utf8");
+          console.log(`Extracted ${notes.length} bytes of release notes for ${ver}`);
+          JS
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: ts-release-dist
+          path: dist-release/
+          retention-days: 14
+
+  publish-npm:
+    name: Publish to npm (OIDC Trusted Publishing / Provenance)
+    needs: [validate-and-pack]
+    if: needs.validate-and-pack.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@power-loop/sdk
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        run: |
+          npm install -g npm@latest
+          npm --version
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v6
+        with:
+          name: ts-release-dist
+          path: dist-release/
+
+      - name: Publish tarball to npm
+        env:
+          NPM_TOKEN_SECRET: ${{ secrets.NPM_TOKEN }}
+          IS_PRERELEASE: ${{ needs.validate-and-pack.outputs.is_prerelease }}
+        run: |
+          if [ -n "${NPM_TOKEN_SECRET:-}" ]; then
+            echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN_SECRET}" > "$HOME/.npmrc"
+            chmod 600 "$HOME/.npmrc"
+            echo "Authenticating to npm via NPM_TOKEN secret with provenance"
+          else
+            echo "Authenticating to npm via OIDC Trusted Publishing with provenance"
+          fi
+
+          DIST_TAG="latest"
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            DIST_TAG="next"
+          fi
+
+          npm publish dist-release/*.tgz --access public --provenance --tag "$DIST_TAG"
+
+  github-release:
+    name: Create GitHub Release
+    needs: [validate-and-pack, publish-npm]
+    if: needs.validate-and-pack.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v6
+        with:
+          name: ts-release-dist
+          path: dist-release/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate-and-pack.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.validate-and-pack.outputs.is_prerelease }}
+        run: |
+          args=(
+            release create "$TAG"
+            dist-release/*.tgz dist-release/SHA256SUMS.txt
+            --title "@power-loop/sdk $TAG"
+          )
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          if [ -s dist-release/release-notes.md ]; then
+            args+=(--notes-file dist-release/release-notes.md)
+          else
+            args+=(--generate-notes)
+          fi
+          gh "${args[@]}"
