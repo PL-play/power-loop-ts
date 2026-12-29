@@ -310,6 +310,7 @@ describe("Phase 7: Durable Timers, Notes/Memory, Todos/Board, Recall, Background
       });
       await store.transitionTimer(sid, tStaleOnce.timer_id, { fromStatus: "armed", toStatus: "firing" });
       await store.transitionTimer(sid, tStalePeriodic.timer_id, { fromStatus: "armed", toStatus: "firing" });
+      await new Promise((r) => setTimeout(r, 5));
       const recovered = await store.recoverStaleFiringTimers({ olderThanMs: 0 });
       expect(recovered).toBeGreaterThanOrEqual(2);
       const afterStaleOnce = await store.getTimer(sid, tStaleOnce.timer_id);
