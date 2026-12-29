@@ -312,6 +312,27 @@ TypeScript 与 Python SDK 完整实现同一套 Schema 18 DDL、Protocol 43 Unic
 
 ---
 
+## 基准性能与 SQL 预算基线
+
+本机 16 vCPU Linux 实测结果（SQLite WAL，Schema 18 / Protocol 43，零延迟 Stub LLM），均可通过 [`bench/sql_budget_and_throughput.ts`](bench/sql_budget_and_throughput.ts) 与 Python `bench/sql_budget.py` 一键复现：
+
+| 指标 | TypeScript (`@power-loop/sdk`) | Python (`power-loop`) | 强制预算门禁 |
+|---|---:|---:|---|
+| 标准发送（`accept` + `claim` + `final`） | **9 SQL** / 3 tx | **8 SQL** / 3 tx | `<= 10 SQL, 3 tx, 0 legacy` |
+| 融合发送（`acceptAndClaim` + `final`） | **5 SQL** / 2 tx | **6 SQL** / 2 tx | `<= 7 SQL, 2 tx, 0 legacy` |
+| 3 轮工具调用控制面 SQL 增量 | **`+0`**（3 → 3） | **`+0`**（4 → 4） | 每工具轮严格 **`+0`** |
+| 单会话顺序持久化吞吐（SQLite WAL，200 轮） | `365.2 turns/sec` | `72.3 turns/sec` | — |
+| 8 会话并发持久化吞吐（SQLite WAL，200 轮） | `781.7 turns/sec` | `118.8 turns/sec` | — |
+
+一条命令复现基准表或演示真实 OS `SIGKILL` 跨语言崩溃接管：
+
+```bash
+pnpm run bench                                        # 输出 Markdown 表格（支持 --json）
+pnpm exec tsx examples/06-python-crash-ts-takeover.ts # Python SIGKILL -> TS 接管 owner_epoch + inspect
+```
+
+---
+
 ## 本地验证与开发
 
 ```bash
