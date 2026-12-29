@@ -102,3 +102,80 @@ jobs:
             if (spec.name !== "smoke") throw new Error("Unexpected workflow: " + spec.name);
             console.log("TARBALL_SMOKE_OK", turn.status, spec.name);
           '
+
+  db-conformance:
+    name: PostgreSQL 16 & MySQL 8.4 Conformance + Cross-Lang Interop
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: pl
+          POSTGRES_PASSWORD: pl
+          POSTGRES_DB: power_loop_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U pl -d power_loop_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: pl
+          MYSQL_DATABASE: power_loop_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -ppl"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    env:
+      POWER_LOOP_TEST_PG_DSN: postgresql://pl:pl@127.0.0.1:5432/power_loop_test
+      POWER_LOOP_TEST_MYSQL_DSN: mysql://root:pl@127.0.0.1:3306/power_loop_test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Python & install power-loop with PG/MySQL drivers
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python power-loop SDK
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install 'power-loop[workflow,postgres,mysql]' cryptography
+          echo "POWER_LOOP_PY_BIN=$(which python)" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm run build
+
+      - name: 3-Dialect Conformance, SQL Budgets & Live TS <-> Python Interop
+        run: >-
+          pnpm exec vitest run
+          tests/conformance/bilateral_schema.test.ts
+          tests/conformance/vectors.test.ts
+          tests/interop/cross_lang_runtime.test.ts
+          tests/interop/cross_lang_state_interop.test.ts
+          tests/unit/phase7_state_and_tools.test.ts
+          tests/unit/phase8_subsystems_and_contrib.test.ts
+          tests/unit/runtime_subagents_effects_d277.test.ts
