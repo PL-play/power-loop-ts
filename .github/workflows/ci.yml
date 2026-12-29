@@ -179,3 +179,4 @@ jobs:
           tests/unit/phase7_state_and_tools.test.ts
           tests/unit/phase8_subsystems_and_contrib.test.ts
           tests/unit/runtime_subagents_effects_d277.test.ts
+          tests/unit/cli_inspect.test.ts

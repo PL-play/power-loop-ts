@@ -345,9 +345,26 @@ Full schema, lock keys, state machine transitions, and recovery guarantees: [`do
 
 | Repository | Version | Status & Role |
 |---|---|---|
-| **[`PL-play/power-loop-ts`](https://github.com/PL-play/power-loop-ts)** (`@power-loop/sdk`) | **`v2.0.4`** | **Flagship SDK** — Active TypeScript native kernel (Node.js `>= 22`, zero native addons) |
-| [`PL-play/power-loop`](https://github.com/PL-play/power-loop) (`power-loop`) | `v14.14.4` | Python reference SDK — Production SDK with 100% live same-DB interop |
-| [`PL-play/power-loop-spec`](https://github.com/PL-play/power-loop-spec) | `v18.43.0` | Language-neutral Schema 18 + Protocol 43 spec, 3-dialect DDLs, conformance vectors & interop harness |
+| **[`PL-play/power-loop-ts`](https://github.com/PL-play/power-loop-ts)** (`@power-loop/sdk`) | **`2.1.x`** | **Flagship SDK** — Active TypeScript native kernel (Node.js `>= 22.13.0`, zero native addons) |
+| [`PL-play/power-loop`](https://github.com/PL-play/power-loop) (`power-loop`) | `14.17.x` | Python reference SDK — Production SDK with 100% live same-DB interop |
+| [`PL-play/power-loop-spec`](https://github.com/PL-play/power-loop-spec) | `Schema 18 · Protocol 43` | Language-neutral Schema 18 + Protocol 43 spec, 3-dialect DDLs, conformance vectors & interop harness |
+
+---
+
+## Read-Only Store Inspection CLI
+
+Inspect any SQLite, PostgreSQL 16, or MySQL 8.4 `power-loop` store directly from the terminal — opens strictly in `schema: "verify"` mode and never creates or mutates tables/rows:
+
+```bash
+# Overview: session tree, owner_epoch leases, armed timers, pending inbox
+npx power-loop inspect ./agent.db
+
+# Single-session detail: active subscriptions, timers, recent messages, usage/fold stats
+npx power-loop inspect ./agent.db --session sess_abc123 --messages 20
+
+# Machine-readable JSON against PostgreSQL / MySQL
+npx power-loop inspect postgresql://user:pass@127.0.0.1:5432/app --prefix pl_ --json
+```
 
 ---
 

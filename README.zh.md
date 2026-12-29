@@ -341,6 +341,23 @@ pnpm exec tsx examples/01-hello-durable-agent.ts
 
 ---
 
+## 轻量只读调试 CLI（`power-loop inspect`）
+
+无需部署后台面板，直接在终端检查任意 SQLite / PostgreSQL 16 / MySQL 8.4 存储的会话树、`owner_epoch` 租约、活跃订阅、定时器与待处理队列（严格以 `schema: "verify"` 只读打开，绝不建表或改数）：
+
+```bash
+# 总览：会话树、租约剩余/过期状态、已武装定时器与 pending 队列
+npx power-loop inspect ./agent.db
+
+# 单会话详情：活跃订阅、定时器、最近消息与用量/折叠统计
+npx power-loop inspect ./agent.db --session sess_abc123 --messages 20
+
+# 输出结构化 JSON 供脚本/管道处理
+npx power-loop inspect postgresql://user:pass@127.0.0.1:5432/app --prefix pl_ --json
+```
+
+---
+
 ## 文档与社区
 
 - [架构原理与 6 表 Schema](docs/architecture.md)
