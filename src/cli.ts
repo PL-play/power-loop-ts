@@ -51,6 +51,7 @@ export interface SessionInspectionSummary {
   wake_pending_count: number;
   cancel_seq: number;
   cancel_reason: string | null;
+  rewake_remaining: number | null;
   active_subscriptions: Array<Record<string, unknown>>;
   active_subscription_count: number;
   fold_stats: Record<string, unknown> | null;
@@ -169,6 +170,12 @@ function extractSessionSummary(row: Record<string, unknown>, nowMs: number): Ses
     foldParsed && typeof foldParsed === "object" && !Array.isArray(foldParsed)
       ? (foldParsed as Record<string, unknown>)
       : null;
+  const routeParsed = parseJsonSafe(row.result_route_json);
+  const rawRq =
+    routeParsed && typeof routeParsed === "object" && !Array.isArray(routeParsed)
+      ? (routeParsed as Record<string, unknown>).rewake_quota
+      : null;
+  const rewakeRemaining = typeof rawRq === "number" && Number.isInteger(rawRq) && rawRq > 0 ? rawRq : null;
 
   return {
     session_id: String(row.session_id),
@@ -193,6 +200,7 @@ function extractSessionSummary(row: Record<string, unknown>, nowMs: number): Ses
     wake_pending_count: Number(row.wake_pending_count ?? 0),
     cancel_seq: Number(row.cancel_seq ?? 0),
     cancel_reason: row.cancel_reason != null ? String(row.cancel_reason) : null,
+    rewake_remaining: rewakeRemaining,
     active_subscriptions: activeSubs,
     active_subscription_count: activeSubs.length,
     fold_stats: foldStats,
@@ -230,7 +238,7 @@ export async function inspectStoreInstance(
       `SELECT session_id, root_session_id, parent_session_id, depth, session_kind, tenant_id, principal_id, ` +
         `descriptor_json, lifecycle, execution_state, send_index, next_seq, last_compact_seq, ` +
         `owner_epoch, owner_node_id, owner_boot_id, owner_lease_until_ms, pending_count, wake_pending_count, ` +
-        `cancel_seq, cancel_reason, fold_stats_json, created_at, updated_at ` +
+        `cancel_seq, cancel_reason, result_route_json, fold_stats_json, created_at, updated_at ` +
         `FROM ${t.sessions} WHERE session_id=?`,
       [sid],
     );
@@ -243,7 +251,7 @@ export async function inspectStoreInstance(
       `SELECT session_id, root_session_id, parent_session_id, depth, session_kind, tenant_id, principal_id, ` +
         `descriptor_json, lifecycle, execution_state, send_index, next_seq, last_compact_seq, ` +
         `owner_epoch, owner_node_id, owner_boot_id, owner_lease_until_ms, pending_count, wake_pending_count, ` +
-        `cancel_seq, cancel_reason, fold_stats_json, created_at, updated_at ` +
+        `cancel_seq, cancel_reason, result_route_json, fold_stats_json, created_at, updated_at ` +
         `FROM ${t.sessions} WHERE parent_session_id=? ORDER BY created_at ASC, session_id ASC LIMIT ?`,
       [sid, limit],
     );
@@ -355,7 +363,7 @@ export async function inspectStoreInstance(
     `SELECT session_id, root_session_id, parent_session_id, depth, session_kind, tenant_id, principal_id, ` +
       `descriptor_json, lifecycle, execution_state, send_index, next_seq, last_compact_seq, ` +
       `owner_epoch, owner_node_id, owner_boot_id, owner_lease_until_ms, pending_count, wake_pending_count, ` +
-      `cancel_seq, cancel_reason, fold_stats_json, created_at, updated_at ` +
+      `cancel_seq, cancel_reason, result_route_json, fold_stats_json, created_at, updated_at ` +
       `FROM ${t.sessions} ${whereClause}` +
       `ORDER BY root_session_id ASC, depth ASC, created_at ASC, session_id ASC LIMIT ?`,
     [limit],
@@ -449,9 +457,10 @@ function formatSessionLine(s: SessionInspectionSummary): string {
   }
   const pendPart = s.pending_count ? ` pending=${s.pending_count}` : "";
   const subsPart = s.active_subscription_count ? ` subs=${s.active_subscription_count}` : "";
+  const rewakePart = s.rewake_remaining ? ` rewake=${s.rewake_remaining}` : "";
   return (
     `${s.session_id} [${s.session_kind}] ${s.lifecycle}/${s.execution_state} ` +
-    `send=#${s.send_index} epoch=${s.owner_epoch}${leasePart}${pendPart}${subsPart}`
+    `send=#${s.send_index} epoch=${s.owner_epoch}${leasePart}${pendPart}${subsPart}${rewakePart}`
   );
 }
 

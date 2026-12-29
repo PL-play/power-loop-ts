@@ -506,6 +506,9 @@ describe("Runtime leases, timers, waiting_continuation memory, subagents, manage
     let l2ToolsSeen: string[] = [];
     let specialistSysPrompt = "";
     let specialistModel = "";
+    let parentReplied = false;
+    let l1Spawned = false;
+    let specSpawned = false;
 
     const baseReg = new ToolRegistry();
     baseReg.register({ name: "bash", description: "dangerous bash" }, () => "bash_ran");
@@ -541,7 +544,8 @@ describe("Runtime leases, timers, waiting_continuation memory, subagents, manage
       return {
         llm: scriptedLlm((req, c) => {
           if (roleTag === "l1_restricted") {
-            if (c === 1) {
+            if (c === 1 && !l1Spawned) {
+              l1Spawned = true;
               // Restricted L1 omits `tools` trying to escalate privileges to bash!
               return new LLMResponse({
                 rawText: "",
@@ -603,7 +607,8 @@ describe("Runtime leases, timers, waiting_continuation memory, subagents, manage
             });
           }
           if (roleTag === "root_spawner") {
-            if (c === 1) {
+            if (c === 1 && !specSpawned) {
+              specSpawned = true;
               return new LLMResponse({
                 rawText: "",
                 toolCalls: [
@@ -621,11 +626,12 @@ describe("Runtime leases, timers, waiting_continuation memory, subagents, manage
             }
             return new LLMResponse({ rawText: "spawned reviewer", finishReason: "stop" });
           }
-          // Parent answering child_asker
+          // Parent answering child_asker (once)
           const askMsg = req.messages.find((m) => String(m.content).includes("Which port?"));
-          if (askMsg && c === 1) {
+          if (askMsg && c === 1 && !parentReplied) {
             const match = /from=([^\]]+)/.exec(String(askMsg.content));
             if (match?.[1]) {
+              parentReplied = true;
               return new LLMResponse({
                 rawText: "",
                 toolCalls: [
@@ -684,7 +690,9 @@ describe("Runtime leases, timers, waiting_continuation memory, subagents, manage
       expect(specialistSysPrompt).toBe("SPEC_PREFIX\n\nSPECIALIST_ROLE");
       expect(specialistModel).toBe("custom-reviewer-model");
 
-      // 3. Child -> "parent" message_agent ask suspends child (auto_close=true), parent replies, child completes & auto-closes!
+      // 3. Design 291: Child -> "parent" message_agent is non-blocking; auto_close=true child closes
+      //    after send #1 with rewake_quota=1, parent replies to reopen (1->0) for send #2 ("USED_8080"),
+      //    then child closes permanently (rewake_quota=0)!
       const parent = await rt.openSession(makeDesc("agent@215", { max_agent_depth: 2 }), {
         actor: hostActor,
       });
@@ -714,8 +722,20 @@ describe("Runtime leases, timers, waiting_continuation memory, subagents, manage
         deadlineMs: Date.now() + 5000,
       });
       expect(askerRes.status).toBe("completed");
-      expect(askerRes.final_text).toBe("USED_8080");
-      expect((await store.getSession(asker.target.session_id))?.lifecycle).toBe("closed");
+      // Wait for parent to reply, reopen child (rewake_quota 1 -> 0), run send #2 ("USED_8080"), and re-close!
+      const deadline2 = Date.now() + 5000;
+      let finalChildRow = await store.getSession(asker.target.session_id);
+      while (
+        Date.now() < deadline2 &&
+        !(Number(finalChildRow?.send_index) === 2 && String(finalChildRow?.lifecycle) === "closed")
+      ) {
+        await new Promise((r) => setTimeout(r, 25));
+        finalChildRow = await store.getSession(asker.target.session_id);
+      }
+      expect(Number(finalChildRow?.send_index)).toBe(2);
+      expect(String(finalChildRow?.lifecycle)).toBe("closed");
+      const childMsgs = await store.listMessages(asker.target.session_id, { limit: 20 });
+      expect(childMsgs.items.some((m) => m.role === "assistant" && m.content === "USED_8080")).toBe(true);
     } finally {
       await rt.aclose();
     }

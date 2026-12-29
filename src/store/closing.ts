@@ -224,14 +224,56 @@ export async function lockSessionsDeepFirst(
     });
 }
 
+function stripRewakeFromRouteJson(rawRoute: unknown): { changed: boolean; nextJson: string | null } {
+  if (typeof rawRoute !== "string" || !rawRoute) return { changed: false, nextJson: null };
+  try {
+    const route = JSON.parse(rawRoute) as Record<string, unknown>;
+    if (!route || typeof route !== "object" || Array.isArray(route)) {
+      return { changed: false, nextJson: null };
+    }
+    let changed = false;
+    for (const k of [
+      "rewake_quota",
+      "last_outbound_msg_seq",
+      "last_outbound_msg_id",
+      "last_inbound_parent_msg_seq",
+    ]) {
+      if (Object.hasOwn(route, k)) {
+        delete route[k];
+        changed = true;
+      }
+    }
+    return changed ? { changed: true, nextJson: canonicalJson(route) } : { changed: false, nextJson: null };
+  } catch {
+    return { changed: false, nextJson: null };
+  }
+}
+
 export async function markClosing(store: SessionStore, tx: Transaction, row: Row): Promise<number> {
   const now = Date.now();
   const sid = String(row.session_id);
-  const changed = await tx.execute(
-    `UPDATE ${store.t.sessions} SET lifecycle='closing',pending_count=0,pending_bytes=0,updated_at=? ` +
-      "WHERE session_id=? AND lifecycle IN ('open','suspended')",
-    [now, sid],
-  );
+  const stripped = stripRewakeFromRouteJson(row.result_route_json);
+  if (String(row.lifecycle) === "closed") {
+    if (stripped.changed) {
+      await tx.execute(`UPDATE ${store.t.sessions} SET result_route_json=?,updated_at=? WHERE session_id=?`, [
+        stripped.nextJson,
+        now,
+        sid,
+      ]);
+    }
+    return 0;
+  }
+  const changed = stripped.changed
+    ? await tx.execute(
+        `UPDATE ${store.t.sessions} SET lifecycle='closing',pending_count=0,pending_bytes=0,result_route_json=?,updated_at=? ` +
+          "WHERE session_id=? AND lifecycle IN ('open','suspended')",
+        [stripped.nextJson, now, sid],
+      )
+    : await tx.execute(
+        `UPDATE ${store.t.sessions} SET lifecycle='closing',pending_count=0,pending_bytes=0,updated_at=? ` +
+          "WHERE session_id=? AND lifecycle IN ('open','suspended')",
+        [now, sid],
+      );
   if (changed > 0 && asInt(row.pending_count) > 0) {
     await tx.execute(
       `UPDATE ${store.t.follow_up_queue} SET status='void',terminal_status='cancelled',` +
@@ -272,6 +314,10 @@ export async function closeIfIdle(
         }
         for (const row of rows) {
           const lc = String(row.lifecycle);
+          if (lc === "closed") {
+            await markClosing(store, tx, row);
+            continue;
+          }
           if (lc !== "open" && lc !== "suspended") continue;
           if (remaining <= 0) return "cleanup_pending";
           remaining -= await markClosing(store, tx, row);

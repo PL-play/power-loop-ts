@@ -15,6 +15,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Read `VERSION` directly from `package.json` as single source of truth to prevent version constant drift.
 - Repository hygiene cleanup: removed internal design numbering from public tool descriptions, docs, and changelog.
 
+## [2.2.0] - 2026-12-29
+
+### Changed
+- **Strictly Non-Blocking `message_agent` & Unified `auto_close` Rewake Quota (`0 / 1 / ∞`)** (synced with `power-loop-spec` and Python `power-loop@14.18.0`):
+  - Removed blocking Condition 4 (`awaiting_reply_send_index` / `awaiting_reply: true`) suspension so `message_agent` is strictly non-blocking and never withholds `agent_result`.
+  - Accepted both `target_session_id` (primary) and `target` (backward-compatible alias) with strict conflict validation (`invalid_options`) and aligned parent lifecycle/kind validation (`session_suspended` / `session_closed` / `forbidden`).
+  - Tracked unclosed child-to-parent `message_agent` turns across `acceptAndClaim`, `claim`, `reclaimRunning`, and queued parent replies (`+0` hot-path SQL, zero Schema 18 DDL), delivering structured `unclosed_message_agent`, `rewake_remaining`, and normative `notice` fields in `agent_result`.
+  - Granted a 1-shot automatic `rewake_quota` (`1 -> 0`) when an `auto_close=true` child finishes with an unclosed parent message, enabling atomic direct-parent reopen (`child -> parent` deep-first lock order with deadlock retries and idempotency-before-lifecycle), while `close()`, `cancel()`, `closeIfIdle()`, and descendant sweeps clear remaining quotas and subtree event subscriptions stay synchronized across revivable closed children.
+  - Surfaced `rewake_remaining` in `RuntimeClient.inspect`, `message_agent(action="inspect")`, and `power-loop inspect` CLI.
+
 ## [2.1.1] - 2026-12-29
 
 ### Fixed

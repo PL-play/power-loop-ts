@@ -82,7 +82,11 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
     output_schema: { type: "object", description: "Optional JSON schema for structured child output" },
     tools: { type: "array", items: { type: "string" }, description: "Optional tool allowlist" },
     skills: { type: "array", items: { type: "string" }, description: "Optional skill allowlist" },
-    auto_close: { type: "boolean", description: "Auto-close child leaf session on terminal completion" },
+    auto_close: {
+      type: "boolean",
+      description:
+        "Auto-close child leaf session on terminal completion (retains 1 automatic rewake quota if it ended with an unclosed child->parent message_agent)",
+    },
     cancel_propagation: { type: "string", enum: ["linked", "independent"] },
     ...(enableSubscriptions
       ? {
@@ -505,7 +509,7 @@ export function createMessageAgentTool(options: { runtime: Runtime; defaultCoale
   const definition: ToolDefinition = {
     name: "message_agent",
     description:
-      "Communicate with, inspect, or manage query subscriptions on child/descendant agent sessions. Supports actions: send (follow_up | steer), inspect, subscribe, unsubscribe.",
+      "Non-blocking communication, inspection, or query subscription management on parent/child/descendant agent sessions. Supports actions: send (follow_up | steer; never suspends your loop; auto_close=true children ending with an unclosed child->parent message retain 1 automatic rewake quota), inspect, subscribe, unsubscribe.",
     backgroundAllowed: false,
     allowedRoles: ["main", "subagent"],
     inputSchema: {
@@ -516,6 +520,10 @@ export function createMessageAgentTool(options: { runtime: Runtime; defaultCoale
           type: "string",
           description:
             "Target session_id (or 'all' / omit for action='subscribe'|'unsubscribe'; 'parent' for child->parent send)",
+        },
+        target: {
+          type: "string",
+          description: "Backward-compatible alias for target_session_id.",
         },
         message: { type: "string" },
         delivery: { type: "string", enum: ["follow_up", "steer"] },
@@ -544,7 +552,16 @@ export function createMessageAgentTool(options: { runtime: Runtime; defaultCoale
     const action = String(args.action ?? "send")
       .trim()
       .toLowerCase();
-    const rawTargetSid = String(args.target_session_id ?? "").trim();
+    const rawPrimaryTarget =
+      args.target_session_id !== undefined && args.target_session_id !== null
+        ? String(args.target_session_id).trim()
+        : "";
+    const rawAliasTarget =
+      args.target !== undefined && args.target !== null ? String(args.target).trim() : "";
+    if (rawPrimaryTarget && rawAliasTarget && rawPrimaryTarget !== rawAliasTarget) {
+      throw new RuntimeRequestError("invalid_options", "target_session_id and target conflict");
+    }
+    const rawTargetSid = rawPrimaryTarget || rawAliasTarget;
     const isSubAction = action === "subscribe" || action === "unsubscribe";
     const isAllTarget = isSubAction && (!rawTargetSid || rawTargetSid.toLowerCase() === "all");
 
@@ -594,11 +611,25 @@ export function createMessageAgentTool(options: { runtime: Runtime; defaultCoale
         ) {
           throw new RuntimeRequestError("forbidden", "parent session inaccessible");
         }
-        if (String(parentRow.lifecycle) !== "open") {
+        const parentLc = String(parentRow.lifecycle);
+        if (parentLc === "suspended") {
+          throw new RuntimeRequestError("session_suspended", "parent session is suspended");
+        }
+        if (parentLc !== "open") {
           throw new RuntimeRequestError("session_closed", "parent session is not open");
         }
         if (String(parentRow.session_kind) !== "agent") {
           throw new RuntimeRequestError("forbidden", "cannot message non-agent parent session");
+        }
+        try {
+          const pDesc = JSON.parse(String(parentRow.descriptor_json ?? "{}")) as {
+            config?: Record<string, unknown>;
+          };
+          if (pDesc.config && "workflow_node" in pDesc.config) {
+            throw new RuntimeRequestError("forbidden", "cannot message workflow_node parent session");
+          }
+        } catch (err) {
+          if (err instanceof RuntimeRequestError) throw err;
         }
         const hostActor = createTrustedActor(
           String(callerRow.tenant_id),
@@ -606,49 +637,94 @@ export function createMessageAgentTool(options: { runtime: Runtime; defaultCoale
           null,
         );
         const envelope = `[SYSTEM · AGENT_MESSAGE · from=${callerSid}]\n${String(msg)}`;
-        const receipt = await runtime.client.send(targetRef, envelope, {
-          messageId,
-          actor: hostActor,
-          kind: "system_notice",
-          priority,
-          wake: true,
-        });
-        toolCtx.messagedTargets?.add(targetSid);
-        // Mark Condition 4 (`awaiting_reply_send_index`) on child's result_route_json so child
-        // suspends in `waiting_continuation` instead of prematurely auto-closing before parent replies!
-        const curSendIdx = toolCtx.sendIndex ?? asInt(callerRow.send_index, 1);
         const now = nowSql(store.db.dialect);
+
+        // Design 291 Stage A: stamp last_outbound_msg_seq + last_outbound_msg_id BEFORE delivery
+        // (eliminating fast-reply races; no has_async_waits / awaiting_reply_send_index).
+        let stamped: { messageId: string; prevSeq: unknown; prevId: unknown } | null = null;
         await store.db.transaction(async (tx) => {
           const crow = await lockSessionRow(tx, store.t.sessions, callerSid);
           if (
-            toolCtx.ownerEpoch != null &&
-            (!crow ||
-              String(crow.execution_state) !== "running" ||
-              asInt(crow.owner_epoch) !== Math.trunc(toolCtx.ownerEpoch))
+            !crow ||
+            String(crow.execution_state) !== "running" ||
+            (toolCtx.ownerEpoch != null && asInt(crow.owner_epoch) !== Math.trunc(toolCtx.ownerEpoch))
           ) {
             throw new SessionLeaseLost(callerSid);
           }
-          if (crow && crow.result_route_json != null) {
+          if (String(crow.lifecycle) !== "open") {
+            throw new RuntimeRequestError("session_closed");
+          }
+          if (crow.result_route_json != null) {
             try {
               const route = JSON.parse(String(crow.result_route_json)) as Record<string, unknown>;
-              route.has_async_waits = true;
-              route.awaiting_reply_send_index = curSendIdx;
+              const prevSeq = route.last_outbound_msg_seq;
+              const prevId = route.last_outbound_msg_id;
+              const effSeq = Math.max(toolCtx.assistantSeq ?? 0, asInt(crow.next_seq, 1) - 1, 1);
+              const prevNum = typeof prevSeq === "number" && Number.isInteger(prevSeq) ? prevSeq : 0;
+              route.last_outbound_msg_seq = Math.max(prevNum, effSeq);
+              route.last_outbound_msg_id = messageId;
               await tx.execute(
                 `UPDATE ${store.t.sessions} SET result_route_json=?,updated_at=${now} WHERE session_id=?`,
                 [canonicalJson(route), callerSid],
               );
+              stamped = { messageId, prevSeq, prevId };
             } catch {
               // ignore malformed route
             }
           }
         });
+
+        let receipt: Awaited<ReturnType<typeof runtime.client.send>>;
+        try {
+          receipt = await runtime.client.send(targetRef, envelope, {
+            messageId,
+            actor: hostActor,
+            kind: "system_notice",
+            priority,
+            wake: true,
+          });
+        } catch (err) {
+          if (err instanceof RuntimeRequestError && stamped !== null) {
+            const comp = stamped as { messageId: string; prevSeq: unknown; prevId: unknown };
+            await store.db.transaction(async (tx) => {
+              const crow = await lockSessionRow(tx, store.t.sessions, callerSid);
+              if (
+                !crow ||
+                String(crow.execution_state) !== "running" ||
+                (toolCtx.ownerEpoch != null && asInt(crow.owner_epoch) !== Math.trunc(toolCtx.ownerEpoch)) ||
+                crow.result_route_json == null
+              ) {
+                return;
+              }
+              try {
+                const route = JSON.parse(String(crow.result_route_json)) as Record<string, unknown>;
+                if (route.last_outbound_msg_id !== comp.messageId) return;
+                if (comp.prevSeq === undefined) {
+                  delete route.last_outbound_msg_seq;
+                  delete route.last_outbound_msg_id;
+                } else {
+                  route.last_outbound_msg_seq = comp.prevSeq;
+                  if (comp.prevId === undefined) delete route.last_outbound_msg_id;
+                  else route.last_outbound_msg_id = comp.prevId;
+                }
+                await tx.execute(
+                  `UPDATE ${store.t.sessions} SET result_route_json=?,updated_at=${now} WHERE session_id=?`,
+                  [canonicalJson(route), callerSid],
+                );
+              } catch {
+                // ignore malformed route
+              }
+            });
+          }
+          throw err;
+        }
+        toolCtx.messagedTargets?.add(targetSid);
         return {
           target_session_id: targetSid,
           message_id: receipt.message_id,
           delivery,
           priority,
           state: receipt.state,
-          awaiting_reply: true,
         };
       }
 
@@ -687,20 +763,36 @@ export function createMessageAgentTool(options: { runtime: Runtime; defaultCoale
       } catch {
         subscriptions = [];
       }
+      const extractRewakeRemaining = (rawRoute: unknown): number | null => {
+        if (typeof rawRoute !== "string" || !rawRoute) return null;
+        try {
+          const parsed = JSON.parse(rawRoute) as Record<string, unknown>;
+          const rq = parsed.rewake_quota;
+          return typeof rq === "number" && Number.isInteger(rq) && rq > 0 ? rq : null;
+        } catch {
+          return null;
+        }
+      };
+      const targetRewake = extractRewakeRemaining(targetRow.result_route_json);
       return {
         session_id: targetSid,
         lifecycle: String(targetRow.lifecycle),
         execution_state: String(targetRow.execution_state),
         send_index: asInt(targetRow.send_index),
         depth: asInt(targetRow.depth),
+        ...(targetRewake !== null ? { rewake_remaining: targetRewake } : {}),
         todo,
         ...(subscriptions.length > 0 ? { subscriptions } : {}),
-        children: children.map((c) => ({
-          session_id: String(c.session_id),
-          lifecycle: String(c.lifecycle),
-          execution_state: String(c.execution_state),
-          send_index: asInt(c.send_index),
-        })),
+        children: children.map((c) => {
+          const childRewake = extractRewakeRemaining(c.result_route_json);
+          return {
+            session_id: String(c.session_id),
+            lifecycle: String(c.lifecycle),
+            execution_state: String(c.execution_state),
+            send_index: asInt(c.send_index),
+            ...(childRewake !== null ? { rewake_remaining: childRewake } : {}),
+          };
+        }),
         messages: msgs.items.map((m) => ({
           seq: m.seq,
           role: m.role,

@@ -1052,6 +1052,21 @@ export function checkSubscriptionQuotas(records: readonly EventSubscriptionRecor
   }
 }
 
+export function enforceSubscriptionQuotasSilently(
+  records: readonly EventSubscriptionRecord[],
+): EventSubscriptionRecord[] {
+  const out: EventSubscriptionRecord[] = [];
+  const bySub = new Map<string, number>();
+  for (const rec of records) {
+    const cnt = (bySub.get(rec.subscriber_session_id) ?? 0) + 1;
+    if (cnt > MAX_SUBSCRIPTIONS_PER_SUBSCRIBER) continue;
+    if (out.length >= MAX_TOTAL_SUBSCRIPTIONS_PER_SESSION) break;
+    bySub.set(rec.subscriber_session_id, cnt);
+    out.push(rec);
+  }
+  return out;
+}
+
 export function mergeInheritedSubscriptions(
   parentRaw: unknown,
   newRaw: unknown,

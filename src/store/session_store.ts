@@ -789,7 +789,7 @@ export class SessionStore {
     return reader.fetchall(
       `SELECT session_id,parent_session_id,root_session_id,depth,session_kind,lifecycle,` +
         "execution_state,send_index,pending_count,wake_pending_count,cancel_propagation," +
-        `descriptor_json,created_at,updated_at FROM ${this.t.sessions} ` +
+        `descriptor_json,result_route_json,created_at,updated_at FROM ${this.t.sessions} ` +
         "WHERE parent_session_id=? ORDER BY created_at ASC, session_id ASC LIMIT ?",
       [parentSessionId, limit],
     );

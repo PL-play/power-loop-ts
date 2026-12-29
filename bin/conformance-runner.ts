@@ -844,6 +844,345 @@ class TsConformanceSut {
         return { passed: true, details: { lifecycle: s.lifecycle, error_code: qrow.error_code } };
       }
 
+      if (scenario === "rewake_quota_reopen_and_exhaust") {
+        const callRef = {
+          store_id: store.storeId,
+          session_id: target.session_id,
+          id: 1,
+          seq: 1,
+          role: "assistant",
+          tool_call_id: "tc_rw1",
+          send_index: 1,
+          round_index: 0,
+        };
+        const parentActor = createTrustedActor("t1", "u1", target.session_id, {
+          call_ref: callRef,
+          tool_call_id: "tc_rw1",
+        });
+        const acDesc = validateRuntimeDescriptor({
+          ...desc,
+          config: { ...desc.config, child_spec: { auto_close: true } },
+        });
+        const { target: childTarget, startRef } = await port.createChild(acDesc, {
+          parent: target,
+          actor: parentActor,
+          callRef,
+          toolCallId: "tc_rw1",
+          body: "child task",
+        });
+        const cb1 = await port.claim(childTarget, { nodeId: "n1", bootId: "b1", ttlS: 30 });
+        assert(cb1 !== null);
+        const srow = await store.db.fetchone(
+          `SELECT result_route_json, next_seq FROM ${store.t.sessions} WHERE session_id=?`,
+          [childTarget.session_id],
+        );
+        const route = JSON.parse(String(srow!.result_route_json)) as Record<string, unknown>;
+        route.last_outbound_msg_seq = Math.max(asInt(srow!.next_seq) - 1, 1);
+        route.last_outbound_msg_id = "msg_c2p_1";
+        await store.db.execute(`UPDATE ${store.t.sessions} SET result_route_json=? WHERE session_id=?`, [
+          canonicalJson(route),
+          childTarget.session_id,
+        ]);
+        const fb1 = await port.final(cb1, {
+          status: "completed",
+          finalText: "turn1 done",
+          deliverToParent: true,
+        });
+        assert(fb1.autoClosed === true && fb1.unclosedMessageAgent === true && fb1.rewakeRemaining === 1);
+        const s1 = await store.db.fetchone(
+          `SELECT lifecycle, result_route_json FROM ${store.t.sessions} WHERE session_id=?`,
+          [childTarget.session_id],
+        );
+        const r1 = JSON.parse(String(s1!.result_route_json)) as Record<string, unknown>;
+        assert(s1!.lifecycle === "closed" && r1.rewake_quota === 1 && !("last_outbound_msg_seq" in r1));
+        const resId1 = resultMessageId(childTarget, startRef, cb1.sendIndex, "agent_result");
+        const prow1 = await store.db.fetchone(
+          `SELECT content_json FROM ${store.t.follow_up_queue} WHERE session_id=? AND item_id=?`,
+          [target.session_id, resId1],
+        );
+        const p1Body = JSON.parse(String(prow1!.content_json)) as Record<string, unknown>;
+        assert(
+          p1Body.unclosed_message_agent === true && p1Body.rewake_remaining === 1 && Boolean(p1Body.notice),
+        );
+        let wakeFalseErr: string | null = null;
+        try {
+          await port.accept(childTarget, "silent", {
+            messageId: "msg_p2c_nowake",
+            actor: parentActor,
+            wake: false,
+          });
+        } catch (err) {
+          if (err instanceof RuntimeRequestError) wakeFalseErr = err.code;
+        }
+        assert(wakeFalseErr === "session_closed");
+        const rcpt2 = await port.accept(childTarget, "Option A", {
+          messageId: "msg_p2c_reopen",
+          actor: parentActor,
+          wake: true,
+        });
+        assert(rcpt2.newly_accepted === true);
+        const s2 = await store.db.fetchone(
+          `SELECT lifecycle, execution_state, result_route_json FROM ${store.t.sessions} WHERE session_id=?`,
+          [childTarget.session_id],
+        );
+        assert(s2!.lifecycle === "open" && s2!.execution_state === "queued");
+        assert(!("rewake_quota" in (JSON.parse(String(s2!.result_route_json)) as Record<string, unknown>)));
+        const cb2 = await port.claim(childTarget, { nodeId: "n1", bootId: "b1", ttlS: 30 });
+        assert(cb2 !== null);
+        const fb2 = await port.final(cb2, {
+          status: "completed",
+          finalText: "turn2 done",
+          deliverToParent: true,
+        });
+        assert(fb2.autoClosed === true && fb2.unclosedMessageAgent === false);
+        let closedErr: string | null = null;
+        try {
+          await port.accept(childTarget, "Another", {
+            messageId: "msg_p2c_after",
+            actor: parentActor,
+            wake: true,
+          });
+        } catch (err) {
+          if (err instanceof RuntimeRequestError) closedErr = err.code;
+        }
+        assert(closedErr === "session_closed");
+        const rcptRetry = await port.accept(childTarget, "Option A", {
+          messageId: "msg_p2c_reopen",
+          actor: parentActor,
+          wake: true,
+        });
+        assert(rcptRetry.newly_accepted === false);
+        return { passed: true, details: { reopened: true, retry_newly_accepted: rcptRetry.newly_accepted } };
+      }
+
+      if (scenario === "rewake_quota_cleared_by_close_and_cancel") {
+        const acDesc = validateRuntimeDescriptor({
+          ...desc,
+          config: { ...desc.config, child_spec: { auto_close: true } },
+        });
+        const callRef1 = {
+          store_id: store.storeId,
+          session_id: target.session_id,
+          id: 1,
+          seq: 1,
+          role: "assistant",
+          tool_call_id: "tc_cl1",
+          send_index: 1,
+          round_index: 0,
+        };
+        const parentActor1 = createTrustedActor("t1", "u1", target.session_id, {
+          call_ref: callRef1,
+          tool_call_id: "tc_cl1",
+        });
+        const { target: c1 } = await port.createChild(acDesc, {
+          parent: target,
+          actor: parentActor1,
+          callRef: callRef1,
+          toolCallId: "tc_cl1",
+          body: "task1",
+        });
+        const b1 = await port.claim(c1, { nodeId: "n1", bootId: "b1", ttlS: 30 });
+        assert(b1 !== null);
+        const r1 = JSON.parse(
+          String(
+            (await store.db.fetchone(`SELECT result_route_json FROM ${store.t.sessions} WHERE session_id=?`, [
+              c1.session_id,
+            ]))!.result_route_json,
+          ),
+        ) as Record<string, unknown>;
+        r1.last_outbound_msg_seq = 1;
+        await store.db.execute(`UPDATE ${store.t.sessions} SET result_route_json=? WHERE session_id=?`, [
+          canonicalJson(r1),
+          c1.session_id,
+        ]);
+        await port.final(b1, { status: "completed", finalText: "d1", deliverToParent: true });
+        await port.close(c1, { actor });
+        let err1: string | null = null;
+        try {
+          await port.accept(c1, "hi", { messageId: "msg_after_close", actor: parentActor1, wake: true });
+        } catch (err) {
+          if (err instanceof RuntimeRequestError) err1 = err.code;
+        }
+        assert(err1 === "session_closed");
+
+        const callRef2 = {
+          store_id: store.storeId,
+          session_id: target.session_id,
+          id: 2,
+          seq: 2,
+          role: "assistant",
+          tool_call_id: "tc_cl2",
+          send_index: 1,
+          round_index: 0,
+        };
+        const parentActor2 = createTrustedActor("t1", "u1", target.session_id, {
+          call_ref: callRef2,
+          tool_call_id: "tc_cl2",
+        });
+        const { target: c2 } = await port.createChild(acDesc, {
+          parent: target,
+          actor: parentActor2,
+          callRef: callRef2,
+          toolCallId: "tc_cl2",
+          body: "task2",
+        });
+        const b2 = await port.claim(c2, { nodeId: "n1", bootId: "b1", ttlS: 30 });
+        assert(b2 !== null);
+        const r2 = JSON.parse(
+          String(
+            (await store.db.fetchone(`SELECT result_route_json FROM ${store.t.sessions} WHERE session_id=?`, [
+              c2.session_id,
+            ]))!.result_route_json,
+          ),
+        ) as Record<string, unknown>;
+        r2.last_outbound_msg_seq = 1;
+        await store.db.execute(`UPDATE ${store.t.sessions} SET result_route_json=? WHERE session_id=?`, [
+          canonicalJson(r2),
+          c2.session_id,
+        ]);
+        await port.final(b2, { status: "completed", finalText: "d2", deliverToParent: true });
+        await port.cancel(target, { scope: "subtree", actor, cancelBy: "user", reason: "stop" });
+        let err2: string | null = null;
+        try {
+          await port.accept(c2, "hi2", { messageId: "msg_after_cancel", actor: parentActor2, wake: true });
+        } catch (err) {
+          if (err instanceof RuntimeRequestError) err2 = err.code;
+        }
+        assert(err2 === "session_closed");
+        return { passed: true, details: { after_close: err1, after_cancel: err2 } };
+      }
+
+      if (scenario === "parent_msg_direction_and_non_completed_cleanup") {
+        const callRef = {
+          store_id: store.storeId,
+          session_id: target.session_id,
+          id: 1,
+          seq: 1,
+          role: "assistant",
+          tool_call_id: "tc_dir",
+          send_index: 1,
+          round_index: 0,
+        };
+        const parentActor = createTrustedActor("t1", "u1", target.session_id, {
+          call_ref: callRef,
+          tool_call_id: "tc_dir",
+        });
+        const acDesc = validateRuntimeDescriptor({
+          ...desc,
+          config: { ...desc.config, child_spec: { auto_close: true } },
+        });
+        const { target: childTarget } = await port.createChild(acDesc, {
+          parent: target,
+          actor: parentActor,
+          callRef,
+          toolCallId: "tc_dir",
+          body: "task",
+        });
+        const cb1 = await port.claim(childTarget, { nodeId: "n1", bootId: "b1", ttlS: 30 });
+        assert(cb1 !== null);
+        const r = JSON.parse(
+          String(
+            (await store.db.fetchone(`SELECT result_route_json FROM ${store.t.sessions} WHERE session_id=?`, [
+              childTarget.session_id,
+            ]))!.result_route_json,
+          ),
+        ) as Record<string, unknown>;
+        r.last_outbound_msg_seq = 1;
+        await store.db.execute(`UPDATE ${store.t.sessions} SET result_route_json=? WHERE session_id=?`, [
+          canonicalJson(r),
+          childTarget.session_id,
+        ]);
+        const fbFail = await port.final(cb1, {
+          status: "failed",
+          errorDetail: "boom",
+          errorCode: "err",
+          deliverToParent: true,
+        });
+        assert(fbFail.autoClosed === false);
+        const rAfterFail = JSON.parse(
+          String(
+            (await store.db.fetchone(`SELECT result_route_json FROM ${store.t.sessions} WHERE session_id=?`, [
+              childTarget.session_id,
+            ]))!.result_route_json,
+          ),
+        ) as Record<string, unknown>;
+        assert(!("last_outbound_msg_seq" in rAfterFail));
+        await port.accept(childTarget, "grandchild note", {
+          messageId: "msg_gc_note",
+          actor,
+          kind: "system_notice",
+          wake: true,
+        });
+        const cb2 = await port.claim(childTarget, { nodeId: "n1", bootId: "b1", ttlS: 30 });
+        assert(cb2 !== null);
+        const r2 = JSON.parse(
+          String(
+            (await store.db.fetchone(`SELECT result_route_json FROM ${store.t.sessions} WHERE session_id=?`, [
+              childTarget.session_id,
+            ]))!.result_route_json,
+          ),
+        ) as Record<string, unknown>;
+        r2.last_outbound_msg_seq = 1;
+        await store.db.execute(`UPDATE ${store.t.sessions} SET result_route_json=? WHERE session_id=?`, [
+          canonicalJson(r2),
+          childTarget.session_id,
+        ]);
+        const fb2 = await port.final(cb2, { status: "completed", finalText: "ok", deliverToParent: true });
+        assert(fb2.unclosedMessageAgent === true && fb2.rewakeRemaining === 1);
+        return { passed: true, details: { unclosed_after_sys_notice: fb2.unclosedMessageAgent } };
+      }
+
+      if (scenario === "queued_parent_reply_closes_unclosed_message") {
+        const callRef = {
+          store_id: store.storeId,
+          session_id: target.session_id,
+          id: 1,
+          seq: 1,
+          role: "assistant",
+          tool_call_id: "tc_qr",
+          send_index: 1,
+          round_index: 0,
+        };
+        const parentActor = createTrustedActor("t1", "u1", target.session_id, {
+          call_ref: callRef,
+          tool_call_id: "tc_qr",
+        });
+        const acDesc = validateRuntimeDescriptor({
+          ...desc,
+          config: { ...desc.config, child_spec: { auto_close: true } },
+        });
+        const { target: childTarget } = await port.createChild(acDesc, {
+          parent: target,
+          actor: parentActor,
+          callRef,
+          toolCallId: "tc_qr",
+          body: "task",
+        });
+        const cb1 = await port.claim(childTarget, { nodeId: "n1", bootId: "b1", ttlS: 30 });
+        assert(cb1 !== null);
+        const r = JSON.parse(
+          String(
+            (await store.db.fetchone(`SELECT result_route_json FROM ${store.t.sessions} WHERE session_id=?`, [
+              childTarget.session_id,
+            ]))!.result_route_json,
+          ),
+        ) as Record<string, unknown>;
+        r.last_outbound_msg_seq = 1;
+        await store.db.execute(`UPDATE ${store.t.sessions} SET result_route_json=? WHERE session_id=?`, [
+          canonicalJson(r),
+          childTarget.session_id,
+        ]);
+        await port.accept(childTarget, "parent reply in queue", {
+          messageId: "ma_p2c_queued",
+          actor: parentActor,
+          kind: "user",
+          wake: true,
+        });
+        const fb1 = await port.final(cb1, { status: "completed", finalText: "done1", deliverToParent: true });
+        assert(fb1.unclosedMessageAgent === false && fb1.executionState === "queued");
+        return { passed: true, details: { unclosed: fb1.unclosedMessageAgent, state: fb1.executionState } };
+      }
+
       throw new RuntimeRequestError("invalid_options", `unknown inbox scenario '${scenario}'`);
     } finally {
       await store.close();

@@ -40,6 +40,7 @@ import {
   type ActiveSubscriptionSummary,
   checkSubscriptionQuotas,
   type EventSubscriptionRecord,
+  enforceSubscriptionQuotasSilently,
   matchesSubscriptionIdentity,
   mergeInheritedSubscriptions,
   parsePersistedSubscriptions,
@@ -71,6 +72,70 @@ import type { SessionStore } from "./session_store.js";
 export const SOFT_PENDING_LIMIT = 100;
 export const HARD_PENDING_LIMIT = 1024;
 export const DEFAULT_MAX_PENDING_BYTES = 1_048_576;
+
+export const NOTICE_UNCLOSED_AUTO_CLOSED =
+  "Child finished turn with an unclosed message_agent; session auto-closed with 1 rewake " +
+  "remaining (call message_agent to wake and continue once, or ignore if no reply is needed).";
+
+export const NOTICE_UNCLOSED_OPEN =
+  "Child finished turn with an unclosed message_agent; session remains open " +
+  "(call message_agent to reply and continue, or ignore if no reply is needed).";
+
+export const NOTICE_UNCLOSED_DEFERRED =
+  "Child finished turn with an unclosed message_agent; auto-close is currently deferred so " +
+  "session remains open (call message_agent to reply and continue, or ignore if no reply is needed).";
+
+const REWAKE_TRACKING_KEYS = [
+  "last_outbound_msg_seq",
+  "last_outbound_msg_id",
+  "last_inbound_parent_msg_seq",
+] as const;
+
+const REWAKE_ALL_KEYS = [...REWAKE_TRACKING_KEYS, "rewake_quota"] as const;
+
+function isParentAgentMessage(kind: string, itemId: string): boolean {
+  return kind === "user" && (itemId.startsWith("ma_") || itemId.startsWith("msg_"));
+}
+
+function parseRewakeQuota(route: Record<string, unknown> | null | undefined): number {
+  if (!route) return 0;
+  const rq = route.rewake_quota;
+  return typeof rq === "number" && Number.isInteger(rq) && rq > 0 ? rq : 0;
+}
+
+function hasRewakeOrTrackingKeys(route: Record<string, unknown> | null | undefined): boolean {
+  if (!route) return false;
+  for (const k of REWAKE_ALL_KEYS) {
+    if (Object.hasOwn(route, k)) return true;
+  }
+  return false;
+}
+
+function stripRewakeRouteKeys(route: Record<string, unknown>, includeQuota: boolean): boolean {
+  let dirty = false;
+  const keys = includeQuota ? REWAKE_ALL_KEYS : REWAKE_TRACKING_KEYS;
+  for (const k of keys) {
+    if (Object.hasOwn(route, k)) {
+      delete route[k];
+      dirty = true;
+    }
+  }
+  return dirty;
+}
+
+function stripRewakeRouteJson(
+  rawRoute: unknown,
+  includeQuota: boolean,
+): { changed: boolean; nextJson: string | null } {
+  const parsed = tryParseOptionalJson<Record<string, unknown>>(rawRoute);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { changed: false, nextJson: null };
+  }
+  if (!stripRewakeRouteKeys(parsed, includeQuota)) {
+    return { changed: false, nextJson: null };
+  }
+  return { changed: true, nextJson: canonicalJson(parsed) };
+}
 
 export interface Receipt {
   input_ref: InputRef | null;
@@ -123,6 +188,8 @@ export interface ClaimedBatch {
   mergedUserText: string;
   /** Structured multimodal content blocks when inbox body was explicitly supplied as a trusted block array. */
   mergedUserContent?: Record<string, unknown>[];
+  /** Design 291: message seq of the latest parent->child message_agent absorbed in this batch. */
+  absorbedParentMsgSeq?: number | null;
   reclaimedNextSeq?: number;
   reclaimedHasAssistant?: boolean;
   reclaimedWasCancelled?: boolean;
@@ -138,6 +205,8 @@ export interface FinalBatch {
   resultSeq: number | null;
   sendIndex: number;
   autoClosed?: boolean;
+  unclosedMessageAgent?: boolean;
+  rewakeRemaining?: number | "unlimited" | null;
   eventSubscriptions?: readonly Record<string, unknown>[];
 }
 
@@ -1073,8 +1142,8 @@ export class RuntimeInputStore {
 
     // Slow diagnostic path: pinpoint exact reason fast UPDATE matched 0 rows.
     const diag = await this.db.fetchone(
-      `SELECT s.session_id,s.tenant_id,s.principal_id,s.parent_session_id,s.lifecycle,` +
-        `s.pending_count,s.pending_bytes,${now} AS db_now,` +
+      `SELECT s.session_id,s.tenant_id,s.principal_id,s.parent_session_id,s.session_kind,s.lifecycle,` +
+        `s.result_route_json,s.pending_count,s.pending_bytes,${now} AS db_now,` +
         "q.id AS existing_id,q.status AS status,q.terminal_status AS terminal_status," +
         "q.request_hash AS existing_hash,q.result_send_index AS result_send_index," +
         "q.delivered_send_index AS delivered_send_index,q.error_detail AS error_detail " +
@@ -1083,14 +1152,32 @@ export class RuntimeInputStore {
     );
     if (!diag) throw new RuntimeRequestError("not_found");
     await this.authorizeRow(this.db, diag, options.actor);
-    if (String(diag.lifecycle) === "suspended") throw new RuntimeRequestError("session_suspended");
-    if (String(diag.lifecycle) !== "open") throw new RuntimeRequestError("session_closed");
+    // Design 291 Stage D: idempotent retry check MUST precede session_closed / session_suspended!
     if (diag.existing_id != null) {
       if (String(diag.existing_hash) !== v.digest) {
         throw new RuntimeRequestError("request_conflict");
       }
       return this.receiptFromRow(v.ref, diag, false);
     }
+    const diagLc = String(diag.lifecycle);
+    if (diagLc === "suspended") throw new RuntimeRequestError("session_suspended");
+    if (diagLc === "closed") {
+      const isDirectParent =
+        options.actor.session_id !== null &&
+        diag.parent_session_id != null &&
+        options.actor.session_id === String(diag.parent_session_id);
+      const diagRoute = tryParseOptionalJson<Record<string, unknown>>(diag.result_route_json);
+      if (
+        v.wakeInt === 1 &&
+        isDirectParent &&
+        String(diag.session_kind) === "agent" &&
+        parseRewakeQuota(diagRoute) >= 1
+      ) {
+        return this.acceptReopenClosedChild(target, v, options, limit, deadlineMs);
+      }
+      throw new RuntimeRequestError("session_closed");
+    }
+    if (diagLc !== "open") throw new RuntimeRequestError("session_closed");
     if (deadlineMs !== null && deadlineMs <= asInt(diag.db_now)) {
       throw new RuntimeRequestError("deadline_expired");
     }
@@ -1189,6 +1276,251 @@ export class RuntimeInputStore {
       }
     }
     throw new CapacityError();
+  }
+
+  private async acceptReopenClosedChild(
+    target: TargetRef,
+    v: ReturnType<RuntimeInputStore["validateAcceptArgs"]>,
+    options: {
+      messageId: string;
+      actor: TrustedActor;
+      priority?: Priority;
+      deadlineMs?: number | null;
+      kind?: string;
+      resultKind?: ResultKind | null;
+      wake?: boolean;
+      replyToSessionId?: string | null;
+      replyResultKind?: ResultKind | null;
+      public?: boolean;
+      maxRounds?: number | null;
+      meta?: Record<string, unknown> | null;
+    },
+    limit: number,
+    deadlineMs: number | null,
+  ): Promise<Receipt> {
+    const now = nowSql(this.db.dialect);
+    const parentSid = options.actor.session_id;
+    if (!parentSid) throw new RuntimeRequestError("session_closed");
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        return await this.db.transaction(async (tx) => {
+          // Global deep-first lock order (Design 217): lock child (depth=d+1) FIRST!
+          const locked = await lockSessionRow(tx, this.s, target.session_id);
+          if (!locked) throw new RuntimeRequestError("not_found");
+          await this.authorizeRow(tx, locked, options.actor);
+
+          // Idempotency check under lock BEFORE lifecycle/quota errors.
+          const existing = await tx.fetchone(
+            `SELECT status,terminal_status,request_hash,result_send_index,delivered_send_index,error_detail ` +
+              `FROM ${this.q} WHERE session_id=? AND item_id=?`,
+            [target.session_id, v.ref.message_id],
+          );
+          if (existing) {
+            if (String(existing.request_hash) !== v.digest) {
+              throw new RuntimeRequestError("request_conflict");
+            }
+            return this.receiptFromRow(v.ref, existing, false);
+          }
+
+          if (
+            locked.parent_session_id == null ||
+            String(locked.parent_session_id) !== parentSid ||
+            String(locked.session_kind) !== "agent"
+          ) {
+            throw new RuntimeRequestError("forbidden");
+          }
+
+          const dbNowRow = await tx.fetchone(`SELECT ${now} AS db_now`);
+          const dbNow = asInt(dbNowRow?.db_now, Date.now());
+          if (deadlineMs !== null && deadlineMs <= dbNow) {
+            throw new RuntimeRequestError("deadline_expired");
+          }
+
+          const lc = String(locked.lifecycle);
+          // Concurrent-open safe branch: another message already reopened this child!
+          if (lc === "open") {
+            if (
+              asInt(locked.pending_count) >= limit ||
+              asInt(locked.pending_bytes) + v.contentBytes > this.inboxByteLimit
+            ) {
+              throw new CapacityError();
+            }
+            const newVer = asInt(locked.inbox_version) + 1;
+            const flipQueued = String(locked.execution_state) === "idle" && v.wakeInt === 1;
+            await tx.execute(
+              `UPDATE ${this.s} SET inbox_version=?,wake_inbox_seq=wake_inbox_seq+?,` +
+                "cancel_by=CASE WHEN ?=1 THEN NULL ELSE cancel_by END," +
+                "wake_pending_count=wake_pending_count+?,pending_count=pending_count+1," +
+                "pending_bytes=pending_bytes+?," +
+                "execution_state=CASE WHEN ?=1 THEN 'queued' ELSE execution_state END," +
+                `updated_at=${now} WHERE session_id=?`,
+              [
+                newVer,
+                v.wakeInt,
+                flipQueued ? 1 : 0,
+                v.wakeInt,
+                v.contentBytes,
+                flipQueued ? 1 : 0,
+                target.session_id,
+              ],
+            );
+            await tx.execute(
+              `INSERT INTO ${this.q} (` +
+                "session_id,item_id,inbox_version,kind,priority,wake,status," +
+                "reply_to_session_id,reply_result_kind,content_json,content_bytes," +
+                "meta_json,request_hash,result_kind,created_at,expires_at" +
+                `) VALUES (?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,${now},?)`,
+              [
+                target.session_id,
+                v.ref.message_id,
+                newVer,
+                v.kind,
+                v.priority,
+                v.wakeInt,
+                options.replyToSessionId ?? null,
+                options.replyResultKind ?? null,
+                v.content,
+                v.contentBytes,
+                v.metaJson,
+                v.digest,
+                options.resultKind ?? null,
+                deadlineMs,
+              ],
+            );
+            return {
+              input_ref: v.ref,
+              target,
+              message_id: v.ref.message_id,
+              newly_accepted: true,
+              state: "accepted",
+              send_index: null,
+              notification: "not_needed",
+            } satisfies Receipt;
+          }
+
+          if (lc === "suspended") throw new RuntimeRequestError("session_suspended");
+          if (lc !== "closed" || String(locked.execution_state) !== "idle") {
+            throw new RuntimeRequestError("session_closed");
+          }
+
+          const route = tryParseOptionalJson<Record<string, unknown>>(locked.result_route_json);
+          const quota = parseRewakeQuota(route);
+          if (!route || quota < 1) {
+            throw new RuntimeRequestError("session_closed");
+          }
+
+          // Reject workflow_node even if somehow marked with rewake_quota.
+          const rawEffDescJson =
+            locked.next_descriptor_json != null && String(locked.next_descriptor_json).length > 0
+              ? String(locked.next_descriptor_json)
+              : String(locked.descriptor_json);
+          const effDesc = validateRuntimeDescriptor(JSON.parse(rawEffDescJson) as Record<string, unknown>);
+          if (effDesc.config && "workflow_node" in effDesc.config) {
+            throw new RuntimeRequestError("forbidden");
+          }
+
+          // Lock direct parent (depth=d) SECOND!
+          const parentRow = await lockSessionRow(tx, this.s, parentSid);
+          if (!parentRow || String(parentRow.lifecycle) !== "open") {
+            throw new RuntimeRequestError("session_closed");
+          }
+
+          if (
+            asInt(locked.pending_count) >= limit ||
+            asInt(locked.pending_bytes) + v.contentBytes > this.inboxByteLimit
+          ) {
+            throw new CapacityError();
+          }
+
+          // Consume 1 rewake quota and clear any stale tracking keys.
+          const nextQuota = quota - 1;
+          stripRewakeRouteKeys(route, true);
+          if (nextQuota > 0) {
+            route.rewake_quota = nextQuota;
+          }
+
+          // Promote next_descriptor_json ?? descriptor_json with lazy TTL pruning of expired subscriptions
+          // (never re-merging parentSubs so single-child unsubscribe never resurrects).
+          const effCfg = { ...(effDesc.config ?? {}) };
+          if (Array.isArray(effCfg.event_subscriptions)) {
+            const pruned = parsePersistedSubscriptions(effCfg.event_subscriptions).filter(
+              (s) => s.expires_at_ms === null || dbNow < s.expires_at_ms,
+            );
+            if (pruned.length > 0) effCfg.event_subscriptions = pruned;
+            else delete effCfg.event_subscriptions;
+          }
+          const finalDesc = validateRuntimeDescriptor({ ...effDesc, config: effCfg });
+          const finalDescJson = canonicalJson(finalDesc);
+          const finalDescHash = descriptorHash(finalDesc);
+
+          const newVer = asInt(locked.inbox_version) + 1;
+          const updated = await tx.execute(
+            `UPDATE ${this.s} SET lifecycle='open',execution_state='queued',` +
+              "inbox_version=?,wake_inbox_seq=wake_inbox_seq+1,cancel_by=NULL,cancel_reason=NULL," +
+              "wake_pending_count=wake_pending_count+1,pending_count=pending_count+1," +
+              "pending_bytes=pending_bytes+?,result_route_json=?," +
+              "descriptor_json=?,descriptor_hash=?,next_descriptor_json=NULL,next_descriptor_hash=NULL," +
+              `updated_at=${now} WHERE session_id=? AND lifecycle='closed' AND execution_state='idle'`,
+            [newVer, v.contentBytes, canonicalJson(route), finalDescJson, finalDescHash, target.session_id],
+          );
+          if (updated !== 1) {
+            throw new RuntimeRequestError("session_closed");
+          }
+
+          await tx.execute(
+            `INSERT INTO ${this.q} (` +
+              "session_id,item_id,inbox_version,kind,priority,wake,status," +
+              "reply_to_session_id,reply_result_kind,content_json,content_bytes," +
+              "meta_json,request_hash,result_kind,created_at,expires_at" +
+              `) VALUES (?,?,?,?,?,1,'pending',?,?,?,?,?,?,?,${now},?)`,
+            [
+              target.session_id,
+              v.ref.message_id,
+              newVer,
+              v.kind,
+              v.priority,
+              options.replyToSessionId ?? null,
+              options.replyResultKind ?? null,
+              v.content,
+              v.contentBytes,
+              v.metaJson,
+              v.digest,
+              options.resultKind ?? null,
+              deadlineMs,
+            ],
+          );
+
+          return {
+            input_ref: v.ref,
+            target,
+            message_id: v.ref.message_id,
+            newly_accepted: true,
+            state: "accepted",
+            send_index: null,
+            notification: "not_needed",
+          } satisfies Receipt;
+        });
+      } catch (err) {
+        if (isDeadlockError(err) && attempt < 3) continue;
+        if (err instanceof RuntimeRequestError) throw err;
+        if (isDuplicateKeyError(err)) {
+          const ex = await this.db.fetchone(
+            `SELECT status,terminal_status,request_hash,result_send_index,delivered_send_index,error_detail ` +
+              `FROM ${this.q} WHERE session_id=? AND item_id=?`,
+            [target.session_id, v.ref.message_id],
+          );
+          if (ex) {
+            if (String(ex.request_hash) !== v.digest) {
+              throw new RuntimeRequestError("request_conflict");
+            }
+            return this.receiptFromRow(v.ref, ex, false);
+          }
+        }
+        throw new StoreError(v.ref, err instanceof Error ? err.message : String(err));
+      }
+    }
+    throw new RuntimeRequestError("session_closed");
   }
 
   async acceptAndClaim(
@@ -1401,6 +1733,7 @@ export class RuntimeInputStore {
           isReclaimed: false,
           mergedUserText,
           ...(isMm ? { mergedUserContent: body } : {}),
+          absorbedParentMsgSeq: isParentAgentMessage(v.kind, v.ref.message_id) ? userSeq : null,
         };
         return { receipt, batch };
       });
@@ -1492,13 +1825,18 @@ export class RuntimeInputStore {
 
       let drainedBytes = 0;
       let drainedWake = 0;
+      let absorbedParentMsgSeq: number | null = null;
       const ids: number[] = [];
       const inputRefs: InputRef[] = [];
       for (const r of pending) {
         ids.push(asInt(r.id));
         drainedBytes += asInt(r.content_bytes);
         drainedWake += asInt(r.wake);
-        inputRefs.push(createInputRef(target.store_id, target.session_id, String(r.item_id)));
+        const itemId = String(r.item_id);
+        if (isParentAgentMessage(String(r.kind), itemId)) {
+          absorbedParentMsgSeq = userSeq;
+        }
+        inputRefs.push(createInputRef(target.store_id, target.session_id, itemId));
       }
 
       const newPendingCount = Math.max(0, asInt(srow.pending_count) - pending.length);
@@ -1571,6 +1909,7 @@ export class RuntimeInputStore {
         isReclaimed: false,
         mergedUserText,
         ...(mergedUserContent ? { mergedUserContent } : {}),
+        absorbedParentMsgSeq,
       };
     });
   }
@@ -1629,7 +1968,7 @@ export class RuntimeInputStore {
       );
 
       const delivered = await tx.fetchall(
-        `SELECT item_id,delivered_seq,content_json FROM ${this.q} ` +
+        `SELECT item_id,kind,delivered_seq,content_json FROM ${this.q} ` +
           "WHERE session_id=? AND delivered_send_index=? AND status='delivered' AND terminal_status IS NULL ORDER BY id ASC",
         [target.session_id, sendIndex],
       );
@@ -1637,6 +1976,15 @@ export class RuntimeInputStore {
         createInputRef(target.store_id, target.session_id, String(r.item_id)),
       );
       const msgSeq = delivered[0] ? asInt(delivered[0].delivered_seq, 1) : Math.max(1, safeNextSeq - 1);
+      let reclaimedAbsorbedParentSeq: number | null = null;
+      for (const r of delivered) {
+        if (isParentAgentMessage(String(r.kind), String(r.item_id))) {
+          const dseq = asInt(r.delivered_seq, msgSeq);
+          if (reclaimedAbsorbedParentSeq === null || dseq > reclaimedAbsorbedParentSeq) {
+            reclaimedAbsorbedParentSeq = dseq;
+          }
+        }
+      }
 
       const reclaimedMerged = mergeInboxContent(delivered);
       return {
@@ -1663,6 +2011,7 @@ export class RuntimeInputStore {
         ...(reclaimedMerged.mergedUserContent
           ? { mergedUserContent: reclaimedMerged.mergedUserContent }
           : {}),
+        absorbedParentMsgSeq: reclaimedAbsorbedParentSeq,
         reclaimedNextSeq: safeNextSeq,
         reclaimedHasAssistant: hasAssistant,
         reclaimedWasCancelled: asInt(srow.cancel_seq) > 0 && srow.cancel_by != null,
@@ -1889,14 +2238,6 @@ export class RuntimeInputStore {
       if (await this.store.hasActiveTimersTx(tx, sid, { includePeriodic })) {
         return true;
       }
-    }
-
-    // Condition 4: child sent a blocking message_agent ask to its parent during this send
-    if (
-      options.route?.awaiting_reply_send_index != null &&
-      asInt(options.route.awaiting_reply_send_index) === Math.trunc(options.sendIndex)
-    ) {
-      return true;
     }
 
     return false;
@@ -2299,6 +2640,66 @@ export class RuntimeInputStore {
           }
         }
 
+        // Design 291 Stage C: evaluate unclosed child->parent message_agent, clean tracking keys,
+        // and prepare normative 3-branch AGENT_RESULT payload + rewake_quota (+0 SQL on normal sends).
+        let routeDirty = false;
+        let unclosedMessageAgent = false;
+        let rewakeRemaining: number | "unlimited" | null = null;
+        let unclosedNotice: string | null = null;
+        if (route !== null && !isDriver) {
+          const rawLastOut = route.last_outbound_msg_seq;
+          const lastOut = typeof rawLastOut === "number" && Number.isInteger(rawLastOut) ? rawLastOut : null;
+          const rawLastIn = route.last_inbound_parent_msg_seq;
+          const persistedIn = typeof rawLastIn === "number" && Number.isInteger(rawLastIn) ? rawLastIn : 0;
+          const lastIn = Math.max(persistedIn, batch.absorbedParentMsgSeq ?? 0);
+          if (awaitingContinuation) {
+            if (lastIn > persistedIn) {
+              route.last_inbound_parent_msg_seq = lastIn;
+              routeDirty = true;
+            }
+          } else {
+            if (
+              effStatus === "completed" &&
+              !cancelledConcurrently &&
+              lastOut !== null &&
+              lastIn <= lastOut
+            ) {
+              if (prelimNextState === "queued") {
+                const queuedParentReply = await tx.fetchone(
+                  `SELECT 1 AS present FROM ${this.q} ` +
+                    "WHERE session_id=? AND status='pending' AND kind='user' " +
+                    "AND (item_id LIKE 'ma!_%' ESCAPE '!' OR item_id LIKE 'msg!_%' ESCAPE '!') " +
+                    "LIMIT 1",
+                  [sid],
+                );
+                unclosedMessageAgent = queuedParentReply === null;
+              } else {
+                unclosedMessageAgent = true;
+              }
+            }
+            if (stripRewakeRouteKeys(route, effStatus === "cancelled")) {
+              routeDirty = true;
+            }
+            if (
+              unclosedMessageAgent &&
+              deliverToParent &&
+              routeTarget !== undefined &&
+              routeResultKind === "agent_result"
+            ) {
+              if (autoClosed) {
+                rewakeRemaining = 1;
+                unclosedNotice = NOTICE_UNCLOSED_AUTO_CLOSED;
+              } else if (!autoCloseFlag) {
+                rewakeRemaining = "unlimited";
+                unclosedNotice = NOTICE_UNCLOSED_OPEN;
+              } else {
+                rewakeRemaining = 1;
+                unclosedNotice = NOTICE_UNCLOSED_DEFERRED;
+              }
+            }
+          }
+        }
+
         // Atomic parent result delivery (same transaction!)
         let deliveredRef: InputRef | null = null;
         let deliveryError: string | null = null;
@@ -2334,6 +2735,13 @@ export class RuntimeInputStore {
                 error_code: effErrorCode,
                 cancel_by: effCancelBy,
                 auto_closed: autoClosed,
+                ...(unclosedMessageAgent && unclosedNotice !== null
+                  ? {
+                      unclosed_message_agent: true,
+                      rewake_remaining: rewakeRemaining,
+                      notice: unclosedNotice,
+                    }
+                  : {}),
               };
               const content = canonicalJson(payload);
               const meta = canonicalJson({ accepted_protocol: PROTOCOL_VERSION });
@@ -2462,6 +2870,23 @@ export class RuntimeInputStore {
           }
         }
 
+        // Grant or clear rewake_quota atomically in the ownership-release UPDATE (+0 extra SQL).
+        if (deliveryError !== null) {
+          rewakeRemaining = null;
+          if (route !== null && Object.hasOwn(route, "rewake_quota")) {
+            delete route.rewake_quota;
+            routeDirty = true;
+          }
+        } else if (autoClosed && deliveredRef !== null && route !== null) {
+          if (unclosedMessageAgent) {
+            route.rewake_quota = 1;
+            routeDirty = true;
+          } else if (Object.hasOwn(route, "rewake_quota")) {
+            delete route.rewake_quota;
+            routeDirty = true;
+          }
+        }
+
         // Release ownership
         const remainingPendingCount = Math.max(0, asInt(srow.pending_count) - pendingCountDelta);
         const remainingPendingBytes = Math.max(0, asInt(srow.pending_bytes) - pendingBytesDelta);
@@ -2473,16 +2898,20 @@ export class RuntimeInputStore {
           : pendingCountDelta > 0
             ? "pending_count=?,pending_bytes=?,wake_pending_count=?,"
             : "";
+        const routeSetSql = routeDirty && route !== null ? "result_route_json=?," : "";
         const relParams: (string | number | null)[] = [nextExecState, nextSeq];
         if (!autoClosed && pendingCountDelta > 0) {
           relParams.push(remainingPendingCount, remainingPendingBytes, remainingWakePending);
+        }
+        if (routeDirty && route !== null) {
+          relParams.push(canonicalJson(route));
         }
         if (updateFoldStats) relParams.push(options.projection!.foldStatsJson ?? null);
         relParams.push(sid, batch.ownerEpoch);
 
         const updated = await tx.execute(
           `UPDATE ${this.s} SET execution_state=?,owner_node_id=NULL,owner_boot_id=NULL,` +
-            `owner_lease_until_ms=NULL,next_seq=?,${lifecycleSql}${foldSetSql}updated_at=${now} ` +
+            `owner_lease_until_ms=NULL,next_seq=?,${lifecycleSql}${routeSetSql}${foldSetSql}updated_at=${now} ` +
             "WHERE session_id=? AND execution_state='running' AND owner_epoch=?",
           relParams,
         );
@@ -2528,6 +2957,8 @@ export class RuntimeInputStore {
           resultSeq: assistantSeq,
           sendIndex: batch.sendIndex,
           autoClosed,
+          unclosedMessageAgent,
+          rewakeRemaining,
           ...(finalEventSubscriptions !== undefined ? { eventSubscriptions: finalEventSubscriptions } : {}),
         };
       });
@@ -2558,9 +2989,9 @@ export class RuntimeInputStore {
       try {
         await this.db.transaction(async (tx) => {
           const parentRow = await this.store.getSession(parentSid, tx);
-          if (!parentRow) return;
+          if (!parentRow || String(parentRow.lifecycle) !== "closed") return;
           const treeRows = await tx.fetchall(
-            `SELECT session_id,parent_session_id,depth,cancel_propagation,lifecycle,execution_state,wake_pending_count ` +
+            `SELECT session_id,parent_session_id,depth,cancel_propagation,lifecycle,execution_state,wake_pending_count,result_route_json ` +
               `FROM ${this.s} WHERE root_session_id=? AND depth>? ORDER BY depth ASC, session_id ASC`,
             [String(parentRow.root_session_id), asInt(parentRow.depth)],
           );
@@ -2571,17 +3002,40 @@ export class RuntimeInputStore {
             list.push(r);
             byParent.set(pid, list);
           }
-          const targets: { sid: string; depth: number; expectedParentSid: string }[] = [];
+          const targets: {
+            sid: string;
+            depth: number;
+            expectedParentSid: string;
+            closedQuotaOnly: boolean;
+          }[] = [];
           const queue = [parentSid];
           while (queue.length > 0) {
             const cur = queue.shift()!;
             for (const c of byParent.get(cur) ?? []) {
               if (String(c.cancel_propagation) !== "linked") continue;
               const lc = String(c.lifecycle);
-              if (lc !== "open" && lc !== "suspended") continue;
               const cSid = String(c.session_id);
-              targets.push({ sid: cSid, depth: asInt(c.depth), expectedParentSid: cur });
-              queue.push(cSid);
+              if (lc === "open" || lc === "suspended") {
+                targets.push({
+                  sid: cSid,
+                  depth: asInt(c.depth),
+                  expectedParentSid: cur,
+                  closedQuotaOnly: false,
+                });
+                queue.push(cSid);
+              } else if (lc === "closed") {
+                const cRoute = tryParseOptionalJson<Record<string, unknown>>(c.result_route_json);
+                if (hasRewakeOrTrackingKeys(cRoute)) {
+                  targets.push({
+                    sid: cSid,
+                    depth: asInt(c.depth),
+                    expectedParentSid: cur,
+                    closedQuotaOnly: true,
+                  });
+                }
+                // Penetrate closed linked intermediate nodes so nested revivable descendants are cleared too.
+                queue.push(cSid);
+              }
             }
           }
           if (targets.length === 0) return;
@@ -2598,7 +3052,17 @@ export class RuntimeInputStore {
             const actualParent = crow.parent_session_id == null ? "" : String(crow.parent_session_id);
             // Re-verify ancestry under lock (guards against concurrent rebind_children).
             if (actualParent !== t.expectedParentSid) {
-              unclosedParents.add(t.expectedParentSid);
+              if (!t.closedQuotaOnly) unclosedParents.add(t.expectedParentSid);
+              continue;
+            }
+            if (lc === "closed") {
+              const stripped = stripRewakeRouteJson(crow.result_route_json, true);
+              if (stripped.changed) {
+                await tx.execute(
+                  `UPDATE ${this.s} SET result_route_json=?,updated_at=${now} WHERE session_id=?`,
+                  [stripped.nextJson, t.sid],
+                );
+              }
               continue;
             }
             // Never close a linked parent above an active/unclosed linked descendant.
@@ -2633,10 +3097,18 @@ export class RuntimeInputStore {
               unclosedParents.add(t.expectedParentSid);
               continue;
             }
-            await tx.execute(
-              `UPDATE ${this.s} SET lifecycle='closed',pending_count=0,pending_bytes=0,updated_at=${now} WHERE session_id=?`,
-              [t.sid],
-            );
+            const stripped = stripRewakeRouteJson(crow.result_route_json, true);
+            if (stripped.changed) {
+              await tx.execute(
+                `UPDATE ${this.s} SET lifecycle='closed',pending_count=0,pending_bytes=0,result_route_json=?,updated_at=${now} WHERE session_id=?`,
+                [stripped.nextJson, t.sid],
+              );
+            } else {
+              await tx.execute(
+                `UPDATE ${this.s} SET lifecycle='closed',pending_count=0,pending_bytes=0,updated_at=${now} WHERE session_id=?`,
+                [t.sid],
+              );
+            }
             if (asInt(crow.pending_count) > 0) {
               await tx.execute(
                 `UPDATE ${this.q} SET status='void',terminal_status='cancelled',cancel_by='removed',` +
@@ -2765,7 +3237,7 @@ export class RuntimeInputStore {
       const lockOrder: string[] = [];
       if (scope === "subtree") {
         const treeRows = await tx.fetchall(
-          `SELECT session_id,parent_session_id,depth,session_kind,cancel_propagation,execution_state ` +
+          `SELECT session_id,parent_session_id,depth,session_kind,cancel_propagation,execution_state,result_route_json ` +
             `FROM ${this.s} WHERE root_session_id=? AND depth>? ORDER BY depth ASC, session_id ASC`,
           [String(rootRow.root_session_id), asInt(rootRow.depth)],
         );
@@ -2777,7 +3249,7 @@ export class RuntimeInputStore {
           byParent.set(pid, list);
         }
         const queue: string[] = [target.session_id];
-        const allReachable: { sid: string; depth: number; execState: string }[] = [];
+        const allReachable: { sid: string; depth: number; execState: string; hasRewakeKeys: boolean }[] = [];
         while (queue.length > 0) {
           const parentSid = queue.shift()!;
           for (const child of byParent.get(parentSid) ?? []) {
@@ -2788,17 +3260,19 @@ export class RuntimeInputStore {
               continue;
             }
             queue.push(cSid);
+            const cRoute = tryParseOptionalJson<Record<string, unknown>>(child.result_route_json);
             allReachable.push({
               sid: cSid,
               depth: asInt(child.depth),
               execState: String(child.execution_state),
+              hasRewakeKeys: hasRewakeOrTrackingKeys(cRoute),
             });
           }
         }
-        // Include queued/running descendants AND idle descendants holding waiting_continuation rows
-        // or armed/firing timers so subtree cancel never leaves zombie timers behind.
+        // Include queued/running descendants, closed/idle descendants holding revivable rewake keys,
+        // and idle descendants holding waiting_continuation rows or armed/firing timers.
         const idleSids = allReachable
-          .filter((d) => d.execState !== "queued" && d.execState !== "running")
+          .filter((d) => d.execState !== "queued" && d.execState !== "running" && !d.hasRewakeKeys)
           .map((d) => d.sid);
         const suspendedWithWaits = new Set<string>();
         if (idleSids.length > 0) {
@@ -2828,7 +3302,11 @@ export class RuntimeInputStore {
           for (const tr of tRows) suspendedWithWaits.add(String(tr.session_id));
         }
         const activeDescendants = allReachable.filter(
-          (d) => d.execState === "queued" || d.execState === "running" || suspendedWithWaits.has(d.sid),
+          (d) =>
+            d.execState === "queued" ||
+            d.execState === "running" ||
+            d.hasRewakeKeys ||
+            suspendedWithWaits.has(d.sid),
         );
         activeDescendants.sort((a, b) =>
           b.depth !== a.depth ? b.depth - a.depth : a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0,
@@ -2864,12 +3342,21 @@ export class RuntimeInputStore {
           [effCancelBy, reason, sid],
         );
         const execState = String(srow.execution_state);
+        const strippedRoute = stripRewakeRouteJson(srow.result_route_json, true);
         if (execState === "running") {
-          await tx.execute(
-            `UPDATE ${this.s} SET cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,` +
-              `pending_count=0,wake_pending_count=0,pending_bytes=0,updated_at=${now} WHERE session_id=?`,
-            [effCancelBy, reason, sid],
-          );
+          if (strippedRoute.changed) {
+            await tx.execute(
+              `UPDATE ${this.s} SET cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,` +
+                `pending_count=0,wake_pending_count=0,pending_bytes=0,result_route_json=?,updated_at=${now} WHERE session_id=?`,
+              [effCancelBy, reason, strippedRoute.nextJson, sid],
+            );
+          } else {
+            await tx.execute(
+              `UPDATE ${this.s} SET cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,` +
+                `pending_count=0,wake_pending_count=0,pending_bytes=0,updated_at=${now} WHERE session_id=?`,
+              [effCancelBy, reason, sid],
+            );
+          }
           cancelledRunningSessionIds.push(sid);
           if (sid === target.session_id) targetState = "cancel_requested";
         } else {
@@ -2880,11 +3367,19 @@ export class RuntimeInputStore {
               "WHERE session_id=? AND status='waiting_continuation' AND terminal_status IS NULL",
             [effCancelBy, reason, sid],
           );
-          await tx.execute(
-            `UPDATE ${this.s} SET execution_state='idle',cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,` +
-              `pending_count=0,wake_pending_count=0,pending_bytes=0,updated_at=${now} WHERE session_id=?`,
-            [effCancelBy, reason, sid],
-          );
+          if (strippedRoute.changed) {
+            await tx.execute(
+              `UPDATE ${this.s} SET execution_state='idle',cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,` +
+                `pending_count=0,wake_pending_count=0,pending_bytes=0,result_route_json=?,updated_at=${now} WHERE session_id=?`,
+              [effCancelBy, reason, strippedRoute.nextJson, sid],
+            );
+          } else {
+            await tx.execute(
+              `UPDATE ${this.s} SET execution_state='idle',cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,` +
+                `pending_count=0,wake_pending_count=0,pending_bytes=0,updated_at=${now} WHERE session_id=?`,
+              [effCancelBy, reason, sid],
+            );
+          }
           if (sid === target.session_id) {
             targetState = voided > 0 || settledWaiting > 0 ? "cancelled" : "idle";
           }
@@ -3022,7 +3517,16 @@ export class RuntimeInputStore {
       const state = await lockSessionRow(tx, this.s, target.session_id);
       if (!state) throw new RuntimeRequestError("not_found");
       await this.authorizeRow(tx, state, options.actor);
-      if (String(state.lifecycle) === "closed") return;
+      const strippedRoute = stripRewakeRouteJson(state.result_route_json, true);
+      if (String(state.lifecycle) === "closed") {
+        if (strippedRoute.changed) {
+          await tx.execute(`UPDATE ${this.s} SET result_route_json=?,updated_at=${now} WHERE session_id=?`, [
+            strippedRoute.nextJson,
+            target.session_id,
+          ]);
+        }
+        return;
+      }
       if (String(state.execution_state) !== "idle" || asInt(state.wake_pending_count) > 0) {
         throw new SessionBusy(target.session_id);
       }
@@ -3038,11 +3542,19 @@ export class RuntimeInputStore {
       );
       if (linkedChild) throw new SessionBusy(target.session_id);
 
-      await tx.execute(
-        `UPDATE ${this.s} SET lifecycle='closed',pending_count=0,pending_bytes=0,updated_at=${now} ` +
-          "WHERE session_id=? AND lifecycle IN ('open','suspended','closing')",
-        [target.session_id],
-      );
+      if (strippedRoute.changed) {
+        await tx.execute(
+          `UPDATE ${this.s} SET lifecycle='closed',pending_count=0,pending_bytes=0,result_route_json=?,updated_at=${now} ` +
+            "WHERE session_id=? AND lifecycle IN ('open','suspended','closing')",
+          [strippedRoute.nextJson, target.session_id],
+        );
+      } else {
+        await tx.execute(
+          `UPDATE ${this.s} SET lifecycle='closed',pending_count=0,pending_bytes=0,updated_at=${now} ` +
+            "WHERE session_id=? AND lifecycle IN ('open','suspended','closing')",
+          [target.session_id],
+        );
+      }
       if (asInt(state.pending_count) > 0) {
         await tx.execute(
           `UPDATE ${this.q} SET status='void',terminal_status='cancelled',cancel_by='removed',` +
@@ -3905,7 +4417,10 @@ export class RuntimeInputStore {
             depth: number;
             parentSid: string | null;
             cfg: Record<string, unknown>;
+            closedRevivable: boolean;
           }> = [];
+          const anyAddIncludeFuture = isAdd && addList.some((r) => r.include_future);
+          const includeClosedRevivable = isRemove || anyAddIncludeFuture;
           const checkParents = new Set<string>();
           const visited = new Set<string>();
 
@@ -3930,13 +4445,13 @@ export class RuntimeInputStore {
               const ph = chunk.map(() => "?").join(",");
               const chunkRows = firstHop
                 ? await tx.fetchall(
-                    `SELECT session_id,parent_session_id,depth,session_kind,descriptor_json,lifecycle ` +
+                    `SELECT session_id,parent_session_id,depth,session_kind,descriptor_json,result_route_json,lifecycle ` +
                       `FROM ${this.s} WHERE session_id IN (${ph}) AND tenant_id=? AND principal_id=? ` +
                       "ORDER BY CASE WHEN lifecycle='open' THEN 0 ELSE 1 END, depth ASC, session_id ASC",
                     [...chunk, tenantId, principalId],
                   )
                 : await tx.fetchall(
-                    `SELECT session_id,parent_session_id,depth,session_kind,descriptor_json,lifecycle ` +
+                    `SELECT session_id,parent_session_id,depth,session_kind,descriptor_json,result_route_json,lifecycle ` +
                       `FROM ${this.s} WHERE parent_session_id IN (${ph}) AND tenant_id=? AND principal_id=? ` +
                       "ORDER BY CASE WHEN lifecycle='open' THEN 0 ELSE 1 END, depth ASC, session_id ASC",
                     [...chunk, tenantId, principalId],
@@ -3956,7 +4471,14 @@ export class RuntimeInputStore {
               visited.add(sid);
               allDescendantSids.add(sid);
               nextFrontier.push(sid);
-              if (String(row.lifecycle) === "open" && String(row.session_kind) === "agent") {
+              const rowLc = String(row.lifecycle);
+              const isOpenAgent = rowLc === "open" && String(row.session_kind) === "agent";
+              const isClosedRevivableAgent =
+                includeClosedRevivable &&
+                rowLc === "closed" &&
+                String(row.session_kind) === "agent" &&
+                parseRewakeQuota(tryParseOptionalJson<Record<string, unknown>>(row.result_route_json)) >= 1;
+              if (isOpenAgent || isClosedRevivableAgent) {
                 let cfg: Record<string, unknown> = {};
                 try {
                   const parsed = JSON.parse(String(row.descriptor_json)) as {
@@ -3977,6 +4499,7 @@ export class RuntimeInputStore {
                     depth: asInt(row.depth),
                     parentSid: row.parent_session_id == null ? null : String(row.parent_session_id),
                     cfg,
+                    closedRevivable: isClosedRevivableAgent,
                   });
                   checkParents.add(sid);
                 }
@@ -4134,17 +4657,26 @@ export class RuntimeInputStore {
           }
           const remainingRulesMap = new Map<string, EventSubscriptionRecord>();
 
-          const nodesToUpdate: Array<{ sid: string; depth: number }> = openNodes.map((n) => ({
-            sid: n.sid,
-            depth: n.depth,
-          }));
+          const nodesToUpdate: Array<{ sid: string; depth: number; closedRevivable: boolean }> =
+            openNodes.map((n) => ({
+              sid: n.sid,
+              depth: n.depth,
+              closedRevivable: n.closedRevivable,
+            }));
           if ((writeCallerSeed || (isAll && isRemove)) && callerLocked !== null) {
-            nodesToUpdate.push({ sid: options.subscriberSid, depth: callerDepth });
+            nodesToUpdate.push({ sid: options.subscriberSid, depth: callerDepth, closedRevivable: false });
           }
 
           for (const item of nodesToUpdate) {
             const srow = lockedRows.get(item.sid);
-            if (!srow || String(srow.lifecycle) !== "open" || String(srow.session_kind) !== "agent") {
+            if (!srow || String(srow.session_kind) !== "agent") {
+              continue;
+            }
+            const sLc = String(srow.lifecycle);
+            const isClosedRevivableLive =
+              sLc === "closed" &&
+              parseRewakeQuota(tryParseOptionalJson<Record<string, unknown>>(srow.result_route_json)) >= 1;
+            if (sLc !== "open" && !(includeClosedRevivable && isClosedRevivableLive)) {
               continue;
             }
             const rawDescJson = String(srow.descriptor_json);
@@ -4208,6 +4740,11 @@ export class RuntimeInputStore {
                 for (const r of addList) {
                   if (item.sid === options.subscriberSid) {
                     if (r.include_future) applicable.push(r);
+                  } else if (isClosedRevivableLive) {
+                    // Design 291: closed revivable descendants only receive future:on rules (silently capped).
+                    if (r.include_future && (r.max_depth === null || item.depth <= r.max_depth)) {
+                      applicable.push(r);
+                    }
                   } else if (r.include_future) {
                     if (r.max_depth === null || item.depth <= r.max_depth) {
                       applicable.push(r);
@@ -4239,7 +4776,11 @@ export class RuntimeInputStore {
                     byKey.set(`${r.subscriber_session_id}\0${r.sub_id}`, r);
                   }
                   subs = [...byKey.values()];
-                  checkSubscriptionQuotas(subs);
+                  if (isClosedRevivableLive) {
+                    subs = enforceSubscriptionQuotasSilently(subs);
+                  } else {
+                    checkSubscriptionQuotas(subs);
+                  }
                 }
               }
 

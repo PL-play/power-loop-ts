@@ -2615,6 +2615,21 @@ describe("Design 290 query subscriptions and lifecycle closure (TS)", () => {
           }
           if (mode.includes("MODE_MSG_PARENT")) {
             if (last?.role === "tool") {
+              // Arm a non-after_delivery timer so the child genuinely enters waiting_continuation
+              // (Design 291 removed Condition 4 blocking on message_agent alone).
+              const sid = buildCtx.target.session_id;
+              await liveStore.createTimer(sid, Date.now() + 60_000, {
+                note: "wait-for-parent",
+                afterDelivery: false,
+              });
+              const srow = await liveStore.getSession(sid);
+              const route = JSON.parse(String(srow?.result_route_json ?? "{}")) as Record<string, unknown>;
+              route.has_async_waits = true;
+              route.has_timers = true;
+              await liveStore.db.execute(
+                `UPDATE ${liveStore.t.sessions} SET result_route_json=? WHERE session_id=?`,
+                [JSON.stringify(route), sid],
+              );
               return new LLMResponse({ rawText: "asked parent", finishReason: "stop" });
             }
             const targetParent = mode.split("PARENT=")[1]!.trim();

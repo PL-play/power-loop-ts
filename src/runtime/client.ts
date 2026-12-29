@@ -146,10 +146,26 @@ export class RuntimeClient {
     send_index: number;
     pending_count: number;
     wake_pending_count: number;
+    rewake_remaining?: number;
   }> {
     this.requireOpen();
     const target: TargetRef = { store_id: ref.store_id, session_id: ref.session_id };
     const row = await this.port.authorizeSession(target, options.actor);
+    let rewakeRemaining: number | undefined;
+    if (typeof row.result_route_json === "string" && row.result_route_json) {
+      try {
+        const route = JSON.parse(row.result_route_json) as Record<string, unknown>;
+        if (
+          typeof route.rewake_quota === "number" &&
+          Number.isInteger(route.rewake_quota) &&
+          route.rewake_quota > 0
+        ) {
+          rewakeRemaining = route.rewake_quota;
+        }
+      } catch {
+        // ignore malformed route
+      }
+    }
     return {
       session_id: String(row.session_id),
       session_kind: String(row.session_kind),
@@ -158,6 +174,7 @@ export class RuntimeClient {
       send_index: Number(row.send_index ?? 0),
       pending_count: Number(row.pending_count ?? 0),
       wake_pending_count: Number(row.wake_pending_count ?? 0),
+      ...(rewakeRemaining !== undefined ? { rewake_remaining: rewakeRemaining } : {}),
     };
   }
 
