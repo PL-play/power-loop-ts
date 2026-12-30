@@ -203,13 +203,19 @@ function normalizePathArg(rawPath: unknown): string[] | null {
 function applyLeafSystemPromptPrefix(node: WorkflowNode, prefix: string): WorkflowNode {
   switch (node.type) {
     case "agent": {
+      const nodePrefix = (node.spec.system_prompt_prefix ?? "").trim();
       const mergedPrefix =
-        node.spec.system_prompt_prefix === undefined || node.spec.system_prompt_prefix === null
+        !nodePrefix || nodePrefix === prefix
           ? prefix
-          : node.spec.system_prompt_prefix.trim();
+          : nodePrefix.startsWith(`${prefix}\n`)
+            ? nodePrefix
+            : `${prefix}\n\n${nodePrefix}`;
       const nextNode: AgentNode = {
         ...node,
         spec: { ...node.spec, system_prompt_prefix: mergedPrefix },
+        ...(node.fallback
+          ? { fallback: applyLeafSystemPromptPrefix(node.fallback, prefix) }
+          : {}),
       };
       return nextNode;
     }

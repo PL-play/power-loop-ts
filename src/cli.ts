@@ -79,8 +79,19 @@ function checkLocalSqliteExists(dsn: string): void {
   } else if (lower.startsWith("sqlite://")) {
     pathStr = raw.slice("sqlite://".length);
   }
-  if (pathStr.startsWith("file:") || pathStr === ":memory:") {
+  if (pathStr === ":memory:") {
     return;
+  }
+  if (pathStr.startsWith("file:")) {
+    const rest = pathStr.slice("file:".length);
+    const qIdx = rest.indexOf("?");
+    const uriBody = qIdx >= 0 ? rest.slice(0, qIdx) : rest;
+    const uriQuery = qIdx >= 0 ? rest.slice(qIdx + 1) : "";
+    if (uriBody === ":memory:" || uriQuery.toLowerCase().includes("mode=memory")) {
+      return;
+    }
+    pathStr = decodeURIComponent(uriBody);
+    if (!pathStr) return;
   }
   if (!fs.existsSync(pathStr) || !fs.statSync(pathStr).isFile()) {
     throw new Error(`SQLite database file not found: ${pathStr}`);
@@ -302,7 +313,7 @@ export async function inspectStoreInstance(
     );
     const recentMessages = [...msgRows].reverse().map((r) => ({
       seq: Number(r.seq),
-      send_index: Number(r.send_index),
+      send_index: r.send_index != null ? Number(r.send_index) : null,
       role: String(r.role),
       state: String(r.state),
       name: r.name != null ? String(r.name) : null,
@@ -370,9 +381,16 @@ export async function inspectStoreInstance(
   );
   const sessions = sessRows.map((r) => extractSessionSummary(r, now));
 
+  const statusExpr =
+    db.dialect === "postgres"
+      ? "(CASE WHEN state_key LIKE 'timer:%' THEN (value_json::jsonb)->>'status' END)"
+      : db.dialect === "mysql"
+        ? "(CASE WHEN state_key LIKE 'timer:%' THEN JSON_UNQUOTE(JSON_EXTRACT(value_json, '$.status')) END)"
+        : "(CASE WHEN state_key LIKE 'timer:%' THEN json_extract(value_json, '$.status') END)";
   const timerRows = await db.fetchall(
     `SELECT session_id, state_key, value_json FROM ${t.session_runtime_state} ` +
-      `WHERE state_key LIKE 'timer:%' ORDER BY session_id ASC, state_key ASC LIMIT 200`,
+      `WHERE state_key LIKE 'timer:%' AND ${statusExpr} IN ('armed', 'firing') ` +
+      "ORDER BY session_id ASC, state_key ASC LIMIT 200",
   );
   const activeTimers: Array<Record<string, unknown>> = [];
   for (const r of timerRows) {
@@ -436,6 +454,7 @@ export async function inspectStore(
   const store = await openStore(dsn, {
     tablePrefix: options.tablePrefix ?? DEFAULT_TABLE_PREFIX,
     schema: "verify",
+    readOnly: true,
   });
   try {
     return await inspectStoreInstance(store, options);
@@ -679,9 +698,11 @@ export async function runCli(
     stderr(`error: missing <dsn_or_sqlite_path>\n${USAGE}`);
     return 2;
   }
-  const limit = Number.parseInt(String(parsed.values.limit ?? "50"), 10);
-  const messagesLimit = Number.parseInt(String(parsed.values.messages ?? "10"), 10);
-  if (!Number.isInteger(limit) || limit < 1 || !Number.isInteger(messagesLimit) || messagesLimit < 0) {
+  const rawLimit = String(parsed.values.limit ?? "50").trim();
+  const rawMessages = String(parsed.values.messages ?? "10").trim();
+  const limit = /^\d+$/.test(rawLimit) ? Number.parseInt(rawLimit, 10) : Number.NaN;
+  const messagesLimit = /^\d+$/.test(rawMessages) ? Number.parseInt(rawMessages, 10) : Number.NaN;
+  if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(messagesLimit) || messagesLimit < 0) {
     stderr("error: --limit must be >= 1 and --messages must be >= 0");
     return 2;
   }

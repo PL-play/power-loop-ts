@@ -99,7 +99,79 @@ export function extractTextFromContent(content: unknown): string {
 
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
-function fileToDataUrl(filePath: string, mimeType: string): string {
+const NATIVE_IMAGE_MIME_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+]);
+
+function normalizeImageMime(mimeType: string): string {
+  const clean = mimeType.trim().toLowerCase().split(";")[0]?.trim() ?? "";
+  return clean === "image/jpg" ? "image/jpeg" : clean;
+}
+
+/** Read pixel width/height from PNG/GIF/JPEG/WebP headers without native dependencies. */
+function readImageDimensions(buf: Buffer, mime: string): { width: number; height: number } | null {
+  try {
+    if (mime === "image/png" && buf.length >= 24 && buf.toString("ascii", 1, 4) === "PNG") {
+      return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+    }
+    if (mime === "image/gif" && buf.length >= 10 && buf.toString("ascii", 0, 3) === "GIF") {
+      return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+    }
+    if (mime === "image/jpeg" && buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+      let offset = 2;
+      while (offset + 2 <= buf.length) {
+        if (buf[offset] !== 0xff) break;
+        while (offset < buf.length && buf[offset] === 0xff) offset += 1;
+        if (offset >= buf.length) break;
+        const marker = buf[offset]!;
+        offset += 1;
+        if (marker === 0xd9 || marker === 0xda) break;
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+        if (offset + 2 > buf.length) break;
+        const segLen = buf.readUInt16BE(offset);
+        if (segLen < 2 || offset + segLen > buf.length) break;
+        const isSof =
+          (marker >= 0xc0 && marker <= 0xc3) ||
+          (marker >= 0xc5 && marker <= 0xc7) ||
+          (marker >= 0xc9 && marker <= 0xcb) ||
+          (marker >= 0xcd && marker <= 0xcf);
+        if (isSof && offset + 7 <= buf.length) {
+          return { height: buf.readUInt16BE(offset + 3), width: buf.readUInt16BE(offset + 5) };
+        }
+        offset += segLen;
+      }
+    }
+    if (
+      mime === "image/webp" &&
+      buf.length >= 25 &&
+      buf.toString("ascii", 0, 4) === "RIFF" &&
+      buf.toString("ascii", 8, 12) === "WEBP"
+    ) {
+      const chunk = buf.toString("ascii", 12, 16);
+      if (chunk === "VP8X" && buf.length >= 30) {
+        const w = 1 + (buf[24]! | (buf[25]! << 8) | (buf[26]! << 16));
+        const h = 1 + (buf[27]! | (buf[28]! << 8) | (buf[29]! << 16));
+        return { width: w, height: h };
+      }
+      if (chunk === "VP8L" && buf.length >= 25) {
+        const bits = buf.readUInt32LE(21);
+        return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+      }
+      if (chunk === "VP8 " && buf.length >= 30) {
+        return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function readAttachmentBuffer(filePath: string): Buffer {
   // Open non-blocking so named pipes (FIFOs) never hang the event loop before fstatSync rejects them.
   const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
   const fd = fs.openSync(filePath, openFlags);
@@ -123,8 +195,7 @@ function fileToDataUrl(filePath: string, mimeType: string): string {
       }
       chunks.push(Buffer.from(scratch.subarray(0, n)));
     }
-    const buf = total === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
-    return `data:${mimeType};base64,${buf.toString("base64")}`;
+    return total === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
   } finally {
     try {
       fs.closeSync(fd);
@@ -135,9 +206,25 @@ function fileToDataUrl(filePath: string, mimeType: string): string {
 }
 
 function renderImageAttachment(ref: AttachmentRef, capabilities: ModelCapabilities): PreparedAttachment {
-  if (capabilities.supportsImageInput === true) {
+  const normMime = normalizeImageMime(ref.mime_type);
+  if (capabilities.supportsImageInput === true && NATIVE_IMAGE_MIME_TYPES.has(normMime)) {
     try {
-      const url = fileToDataUrl(ref.path, ref.mime_type);
+      const buf = readAttachmentBuffer(ref.path);
+      if (typeof capabilities.maxImageEdge === "number" && capabilities.maxImageEdge > 0) {
+        const dims = readImageDimensions(buf, normMime);
+        if (dims && Math.max(dims.width, dims.height) > capabilities.maxImageEdge) {
+          const text =
+            `[图片 ${describeAttachmentRef(ref)}（${dims.width}x${dims.height} 超过模型最大边长限制 ${capabilities.maxImageEdge}px）` +
+            "——已降级为文本占位以免请求被上游拒绝；请缩放后再查看。]";
+          return {
+            ref,
+            textFallback: text,
+            renderedParts: [{ type: "text", text }],
+            strategy: "image-unsupported",
+          };
+        }
+      }
+      const url = `data:${normMime};base64,${buf.toString("base64")}`;
       return {
         ref,
         textFallback: "",
@@ -158,8 +245,8 @@ function renderImageAttachment(ref: AttachmentRef, capabilities: ModelCapabiliti
   }
 
   const text =
-    `[图片 ${describeAttachmentRef(ref)}——**当前模型看不了图片，你没有看到它的内容**。` +
-    "不要凭空描述这张图；需要时由可看图的工具或模型按上面的坐标回取原图。]";
+    `[图片 ${describeAttachmentRef(ref)}——**当前模型看不了该图片（格式不受原生支持或模型不支持图片输入），你没有看到它的内容**。` +
+    "不要凭空描述这张图；需要时由可看图的工具或转换格式后按上面的坐标回取原图。]";
   return {
     ref,
     textFallback: text,

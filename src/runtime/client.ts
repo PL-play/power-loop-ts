@@ -4,6 +4,7 @@ import type {
   CancelPropagation,
   InputRef,
   Priority,
+  ResultKind,
   TargetRef,
   TrustedActor,
 } from "../canonical/identifiers.js";
@@ -14,6 +15,8 @@ import type {
   RepairResult,
   Result,
   RuntimeInputStore,
+  SetLifecycleOptions,
+  SetLifecycleResult,
 } from "../store/runtime_input_store.js";
 import type { SessionStore, StoredMessage } from "../store/session_store.js";
 import { submitWorkflow, type WorkflowRunHandle } from "../workflow/runner.js";
@@ -83,6 +86,7 @@ export class RuntimeClient {
       deadlineMs?: number | null;
       wake?: boolean;
       kind?: string;
+      replyRoute?: { target: TargetRef; result_kind: ResultKind } | null;
     },
   ): Promise<Receipt> {
     this.requireOpen();
@@ -102,6 +106,7 @@ export class RuntimeClient {
           priority: options.priority,
           deadlineMs: options.deadlineMs,
           kind: options.kind,
+          replyRoute: options.replyRoute,
           canExecute: (desc) => worker.runtime.factory.canExecute(desc),
         });
         if (batch !== null) {
@@ -272,6 +277,23 @@ export class RuntimeClient {
   async close(target: TargetRef, options: { actor: TrustedActor }): Promise<void> {
     this.requireOpen();
     await this.port.close(target, options);
+  }
+
+  async setLifecycle(
+    target: TargetRef,
+    lifecycle: "open" | "suspended" | "closed",
+    options: SetLifecycleOptions,
+  ): Promise<SetLifecycleResult> {
+    this.requireOpen();
+    const res = await this.port.setLifecycle(target, lifecycle, options);
+    if (res.need_wake) {
+      await this.wakeTransport.publishWake(target.session_id, { reason: "lifecycle_open" });
+    }
+    const cancelBy = options.actor.session_id !== null ? "agent" : "user";
+    for (const stoppedSid of res.stopped_running_session_ids) {
+      await this.wakeTransport.publishCancel(stoppedSid, { cancelBy });
+    }
+    return res;
   }
 
   async listMessages(

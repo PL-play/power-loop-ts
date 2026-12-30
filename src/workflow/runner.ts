@@ -339,20 +339,38 @@ export async function submitWorkflow(
 
 function checkBudgetExhausted(
   budget: Record<string, unknown> | null | undefined,
-  usage: Record<string, number> | undefined,
+  usage: Record<string, unknown> | undefined,
 ): void {
   if (!budget || !usage) return;
-  const checks: [string, string][] = [
-    ["max_tokens", "total_tokens"],
-    ["max_cost_usd", "cost_usd"],
-    ["max_rounds", "rounds"],
-    ["max_calls", "calls"],
+  const rawTotals =
+    usage.totals && typeof usage.totals === "object" && !Array.isArray(usage.totals)
+      ? (usage.totals as Record<string, unknown>)
+      : usage;
+  const numField = (obj: Record<string, unknown>, key: string): number | null =>
+    typeof obj[key] === "number" && Number.isFinite(obj[key] as number) ? (obj[key] as number) : null;
+
+  const stopPctRaw = numField(budget, "stop_at_remaining_pct");
+  const stopFactor =
+    stopPctRaw !== null && stopPctRaw > 0 && stopPctRaw < 100 ? 1 - stopPctRaw / 100 : 1;
+
+  const totalTokens =
+    numField(rawTotals, "total_tokens") ??
+    ((numField(rawTotals, "prompt_tokens") ?? numField(rawTotals, "input_tokens") ?? 0) +
+      (numField(rawTotals, "completion_tokens") ?? numField(rawTotals, "output_tokens") ?? 0));
+
+  const checks: [string, number][] = [
+    ["max_tokens", totalTokens],
+    ["max_cost_usd", numField(rawTotals, "cost_usd") ?? 0],
+    ["max_rounds", numField(rawTotals, "rounds") ?? 0],
+    ["max_calls", numField(rawTotals, "calls") ?? 0],
   ];
-  for (const [bKey, uKey] of checks) {
-    const limit = typeof budget[bKey] === "number" ? budget[bKey] : null;
-    const used = typeof usage[uKey] === "number" ? usage[uKey] : 0;
-    if (limit !== null && used >= limit) {
-      throw new RuntimeRequestError("budget_exceeded", `${bKey} (${used}/${limit}) exceeded`);
+  for (const [bKey, used] of checks) {
+    const limit = numField(budget, bKey);
+    if (limit !== null && limit > 0) {
+      const effectiveLimit = limit * stopFactor;
+      if (used >= effectiveLimit) {
+        throw new RuntimeRequestError("budget_exceeded", `${bKey} (${used}/${effectiveLimit}) exceeded`);
+      }
     }
   }
 }
@@ -390,19 +408,18 @@ export async function resumeRun(
   }
   const spec = WorkflowSpec.fromJson(wfCfg.spec as Record<string, unknown>);
 
-  // Validate target node & compute downstream closure BEFORE touching DB state
-  let plan: ReturnType<typeof planContinuation>;
+  // Validate target node & downstream closure BEFORE touching DB state
   try {
-    plan = planContinuation(spec, options.nodeId);
+    planContinuation(spec, options.nodeId);
   } catch (err) {
     throw new RuntimeRequestError("invalid_options", err instanceof Error ? err.message : String(err));
   }
 
+  // Canonical resume payload matching spec/06-workflow-yaml.md & Python runner.py
   const resumePayload = {
     workflow_resume: {
       node_id: options.nodeId,
       message: options.message,
-      invalidated: [...plan.invalidated],
     },
   };
   const v = port.validateAcceptArgs(driverTarget, resumePayload, {
@@ -421,12 +438,7 @@ export async function resumeRun(
     newlyAccepted = await store.db.transaction(async (tx) => {
       const locked = await lockSessionRow(tx, store.t.sessions, driverTarget.session_id);
       if (!locked) throw new RuntimeRequestError("not_found");
-      if (String(locked.lifecycle) === "suspended") {
-        throw new RuntimeRequestError("session_suspended");
-      }
-      if (String(locked.lifecycle) !== "open") {
-        throw new RuntimeRequestError("session_closed");
-      }
+      // Check idempotency BEFORE lifecycle guards (matches accept() and Python resume_run)
       const existingItem = await tx.fetchone(
         `SELECT item_id, request_hash FROM ${store.t.follow_up_queue} WHERE session_id=? AND item_id=?`,
         [driverTarget.session_id, v.ref.message_id],
@@ -437,6 +449,12 @@ export async function resumeRun(
         }
         return false;
       }
+      if (String(locked.lifecycle) === "suspended") {
+        throw new RuntimeRequestError("session_suspended");
+      }
+      if (String(locked.lifecycle) !== "open") {
+        throw new RuntimeRequestError("session_closed");
+      }
       const runDoc = await getJournalEntry<WorkflowRunJournalRecord>(
         store,
         driverTarget.session_id,
@@ -446,7 +464,10 @@ export async function resumeRun(
       if (runDoc?.aggregate_delivered !== true || String(locked.execution_state) !== "idle") {
         throw new RuntimeRequestError("target_not_resumable", "Use send for a running leaf.");
       }
-      checkBudgetExhausted(spec.budget, runDoc.usage);
+      const runUsage =
+        runDoc.usage ??
+        ((runDoc.result as Record<string, unknown> | null)?.usage as Record<string, unknown> | undefined);
+      checkBudgetExhausted(spec.budget, runUsage);
       if (
         asInt(locked.pending_count) >= port.softPendingLimit ||
         asInt(locked.pending_bytes) + v.contentBytes > port.inboxByteLimit
@@ -751,10 +772,14 @@ export async function executeWorkflowDriverBatch(
     const parsedBody = JSON.parse(batch.mergedUserText) as Record<string, unknown>;
     if (parsedBody?.workflow_resume && typeof parsedBody.workflow_resume === "object") {
       const wr = parsedBody.workflow_resume as Record<string, unknown>;
+      const nodeId = String(wr.node_id ?? "");
+      const explicitInv = Array.isArray(wr.invalidated) ? wr.invalidated.map(String) : [];
+      const computedInv =
+        explicitInv.length > 0 ? explicitInv : [...planContinuation(spec, nodeId).invalidated];
       resumeReq = {
-        node_id: String(wr.node_id ?? ""),
+        node_id: nodeId,
         message: String(wr.message ?? ""),
-        invalidated: Array.isArray(wr.invalidated) ? wr.invalidated.map(String) : [],
+        invalidated: computedInv,
       };
     }
   } catch {
@@ -821,7 +846,10 @@ export async function executeWorkflowDriverBatch(
     ) {
       priorByComposite.set(ck, rec);
     }
-    if (rec.session_id) {
+    if (
+      rec.session_id &&
+      (resumeReq === null || !invalidatedSet.has(rec.path) || rec.continuation >= continuationSeq)
+    ) {
       lastSessionByScopedNode.set(scopedSessionKey(rec.path, rec.iteration_path ?? []), rec.session_id);
     }
   }
@@ -829,9 +857,22 @@ export async function executeWorkflowDriverBatch(
   const rootResults = new Map<string, AgentResult>();
   const errors: string[] = [];
   const state: { lastResult: AgentResult | null } = { lastResult: null };
+  let consumedResumeTarget = false;
   const activeLeaves = new Set<TargetRef>();
   const attemptStartedAtMs = runDoc?.attempt_started_at_ms ?? Date.now();
-  let totalUsage = normalizeUsage(runDoc?.usage ?? emptyUsage());
+  const savedUsage =
+    runDoc?.usage ??
+    ((runDoc?.result as Record<string, unknown> | null)?.usage as Record<string, unknown> | undefined);
+  const rawSavedUsage =
+    savedUsage &&
+    typeof savedUsage === "object" &&
+    !Array.isArray(savedUsage) &&
+    "totals" in savedUsage &&
+    savedUsage.totals &&
+    typeof savedUsage.totals === "object"
+      ? (savedUsage.totals as Record<string, unknown>)
+      : savedUsage;
+  let totalUsage = normalizeUsage(rawSavedUsage ?? emptyUsage());
 
   const checkBudget = (): void => {
     if (!spec.budget) return;
@@ -905,8 +946,11 @@ export async function executeWorkflowDriverBatch(
 
     // Assemble leaf input prompt
     const promptParts: string[] = [];
-    if (resumeReq && resumeReq.node_id === node.id) {
-      promptParts.push(resumeReq.message);
+    const isInitialResumedTarget =
+      resumeReq !== null && resumeReq.node_id === node.id && !consumedResumeTarget && !loopFeedback;
+    if (isInitialResumedTarget) {
+      consumedResumeTarget = true;
+      promptParts.push(resumeReq!.message);
     } else {
       if (loopFeedback && continueNodes.has(node.id)) {
         promptParts.push(loopFeedback);
@@ -929,11 +973,11 @@ export async function executeWorkflowDriverBatch(
     }
     const leafPrompt = promptParts.filter(Boolean).join("\n\n") || `Execute node ${node.id}`;
 
-    // On resumeRun, ONLY reuse prior.session_id for the exact resumed target node (node.id === resumeReq.node_id);
+    // On resumeRun, ONLY reuse prior.session_id for the exact resumed target node on its initial resumed execution;
     // invalidated downstream nodes MUST spawn fresh sessions so they don't inherit stale conversation history!
     const scopedKey = scopedSessionKey(node.id, iterPath);
     const existingSidForContinue =
-      (resumeReq !== null && resumeReq.node_id === node.id ? prior?.session_id : undefined) ??
+      (isInitialResumedTarget ? prior?.session_id : undefined) ??
       (continueNodes.has(node.id) ? lastSessionByScopedNode.get(scopedKey) : undefined);
 
     const rawRetry = node.retry as Record<string, unknown> | null | undefined;

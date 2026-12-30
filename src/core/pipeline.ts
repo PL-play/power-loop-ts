@@ -40,6 +40,7 @@ import type { NotesPolicy } from "../tools/notes.js";
 import { CHARS_PER_TOKEN, estimateTextTokens, estimateTokens } from "./budget.js";
 import { buildCompactNoteMessage, type CompactionPlan, type Compactor, DefaultCompactor } from "./compact.js";
 import { AgentEventBus, AgentEventType } from "./events.js";
+import { parseStructured, StructuredOutputError } from "./structured.js";
 import { type FoldStrategy, foldDue } from "./fold.js";
 import {
   foldToolRoundsWithMessages,
@@ -166,6 +167,7 @@ export interface AgentLoopConfig {
 export interface AgentLoopResult {
   status: TerminalStatus;
   finalText: string;
+  structuredOutput?: Record<string, unknown> | null;
   rounds: number;
   usage: LLMTokenUsage;
   sendIndex: number | null;
@@ -957,6 +959,7 @@ export class AgentPipeline {
     const finalBatch = await port.final(batch, {
       status: execResult.status,
       finalText: execResult.finalText,
+      structuredOutput: execResult.structuredOutput ?? null,
       usage: execResult.usage as Record<string, unknown>,
       errorCode: execResult.errorCode,
       errorDetail: execResult.error,
@@ -1074,6 +1077,8 @@ export class AgentPipeline {
     const { sessionId, sendIndex, history, store, signal } = ctx;
     let totalUsage = emptyUsage();
     let finalText = "";
+    let structuredOutput: Record<string, unknown> | null = null;
+    let leaseLost = false;
     let finalReasoningContent: string | null = null;
     let finalThinkingBlocks: Record<string, unknown>[] | null = null;
     let finalReasoningModel: string | null = null;
@@ -2449,11 +2454,46 @@ export class AgentPipeline {
         finalText = lastNonEmptyAssistantText;
         finalAssistantPersisted = true;
       }
+
+      if (status === "completed" && !turnPassed && this.config.responseFormat != null) {
+        const rf = this.config.responseFormat;
+        const rfType = typeof rf.type === "string" ? rf.type : null;
+        if (rfType === "json_schema" || rfType === "json_object") {
+          const jsBlock =
+            rfType === "json_schema" &&
+            rf.json_schema &&
+            typeof rf.json_schema === "object" &&
+            !Array.isArray(rf.json_schema)
+              ? (rf.json_schema as Record<string, unknown>)
+              : null;
+          const schema =
+            jsBlock &&
+            jsBlock.schema &&
+            typeof jsBlock.schema === "object" &&
+            !Array.isArray(jsBlock.schema)
+              ? (jsBlock.schema as Record<string, unknown>)
+              : null;
+          try {
+            structuredOutput = parseStructured(finalText, { schema });
+          } catch (sErr) {
+            if (sErr instanceof StructuredOutputError) {
+              status = "failed";
+              errorCode = "structured_output_invalid";
+              error = sErr.message;
+              structuredOutput = null;
+            } else {
+              throw sErr;
+            }
+          }
+        }
+      }
     } catch (err) {
       if (err instanceof SessionLeaseLost) {
+        leaseLost = true;
         throw err;
       }
       if (signal?.reason instanceof SessionLeaseLost) {
+        leaseLost = true;
         throw signal.reason;
       }
       if (err instanceof CancellationRequested || signal?.aborted) {
@@ -2517,53 +2557,63 @@ export class AgentPipeline {
       }
     } finally {
       discardQueuedImages(imageQueueKey);
-      const endCtx: SessionEndCtx = {
-        directive: HookDirective.CONTINUE,
-        sessionId,
-        roundIndex: roundsExecuted,
-        values: {},
-        status,
-        finalText,
-        rounds: roundsExecuted,
-      };
-      await this.hooks.runAsync(HookPoint.SESSION_END, endCtx);
-      if (this.config.memory) {
-        try {
-          await this.config.memory.remember({
-            snapshot: {
-              sessionId: sessionId ?? "",
-              messages: [...history],
-              finalText,
-              rounds: roundsExecuted,
-              status,
-              metadata: {},
-            },
-            sessionId,
-          });
-        } catch (err) {
-          this.emit(
-            AgentEventType.MEMORY_FAILED,
-            {
-              phase: "remember",
-              error_type: err instanceof Error ? err.name : typeof err,
-              error_message: (err instanceof Error ? err.message : String(err)).slice(0, 500),
-            },
-            sessionId,
-            roundsExecuted,
-          );
+      if (leaseLost) {
+        this.emit(
+          AgentEventType.SESSION_ENDED,
+          { status: "lease_lost", rounds: roundsExecuted, finalTextLength: finalText.length },
+          sessionId,
+          roundsExecuted,
+        );
+      } else {
+        const endCtx: SessionEndCtx = {
+          directive: HookDirective.CONTINUE,
+          sessionId,
+          roundIndex: roundsExecuted,
+          values: {},
+          status,
+          finalText,
+          rounds: roundsExecuted,
+        };
+        await this.hooks.runAsync(HookPoint.SESSION_END, endCtx);
+        if (this.config.memory) {
+          try {
+            await this.config.memory.remember({
+              snapshot: {
+                sessionId: sessionId ?? "",
+                messages: [...history],
+                finalText,
+                rounds: roundsExecuted,
+                status,
+                metadata: {},
+              },
+              sessionId,
+            });
+          } catch (err) {
+            this.emit(
+              AgentEventType.MEMORY_FAILED,
+              {
+                phase: "remember",
+                error_type: err instanceof Error ? err.name : typeof err,
+                error_message: (err instanceof Error ? err.message : String(err)).slice(0, 500),
+              },
+              sessionId,
+              roundsExecuted,
+            );
+          }
         }
+        this.emit(
+          AgentEventType.SESSION_ENDED,
+          { status, rounds: roundsExecuted, finalTextLength: finalText.length },
+          sessionId,
+          roundsExecuted,
+        );
       }
-      this.emit(
-        AgentEventType.SESSION_ENDED,
-        { status, rounds: roundsExecuted, finalTextLength: finalText.length },
-        sessionId,
-        roundsExecuted,
-      );
     }
 
     return {
       status,
       finalText,
+      structuredOutput,
       rounds: roundsExecuted,
       usage: totalUsage,
       sendIndex,

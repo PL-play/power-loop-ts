@@ -206,7 +206,7 @@ registry.register(spawnTool.definition, spawnTool.handler);
 registry.register(msgTool.definition, msgTool.handler);
 
 // Inside a session, the model can invoke:
-// - spawn_agent({ task: "...", auto_close: true, subscribe: "descendants" })
+// - spawn_agent({ task: "...", auto_close: true, subscribe: "L1+" })
 // - schedule_wakeup({ delay_seconds: 3600, note: "follow up on build" })
 // Cascading cancellation across all linked descendants:
 await runtime.client.cancel(target, { actor, scope: "subtree", onlyLinked: true });
@@ -345,8 +345,8 @@ Full schema, lock keys, state machine transitions, and recovery guarantees: [`do
 
 | Repository | Version | Status & Role |
 |---|---|---|
-| **[`PL-play/power-loop-ts`](https://github.com/PL-play/power-loop-ts)** (`@power-loop/sdk`) | **`2.1.x`** | **Flagship SDK** — Active TypeScript native kernel (Node.js `>= 22.13.0`, zero native addons) |
-| [`PL-play/power-loop`](https://github.com/PL-play/power-loop) (`power-loop`) | `14.17.x` | Python reference SDK — Production SDK with 100% live same-DB interop |
+| **[`PL-play/power-loop-ts`](https://github.com/PL-play/power-loop-ts)** (`@power-loop/sdk`) | **`2.2.x`** | **Flagship SDK** — Active TypeScript native kernel (Node.js `>= 22.13.0`, zero native addons) |
+| [`PL-play/power-loop`](https://github.com/PL-play/power-loop) (`power-loop`) | `14.18.x` | Python reference SDK — Production SDK with 100% live same-DB interop |
 | [`PL-play/power-loop-spec`](https://github.com/PL-play/power-loop-spec) | `Schema 18 · Protocol 43` | Language-neutral Schema 18 + Protocol 43 spec, 3-dialect DDLs, conformance vectors & interop harness |
 
 ---

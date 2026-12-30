@@ -32,6 +32,9 @@ export interface SpawnAgentToolOptions {
   maxActiveChildren?: number | null;
   defaultCoalesceSeconds?: number;
   defaultSubscriptions?: unknown;
+  defaultSystemPromptPrefix?: string | null;
+  allowDefinitionRefOverride?: boolean;
+  allowConfigOverride?: boolean;
   defaultDescriptorBuilder?: (
     parentDescriptor: RuntimeDescriptor,
     args: Record<string, unknown>,
@@ -66,6 +69,12 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
     throw new RuntimeRequestError("invalid_options", "maxActiveChildren must be a positive integer");
   }
   const configuredDefaultSubscriptions = options.defaultSubscriptions;
+  const allowDefinitionRefOverride = options.allowDefinitionRefOverride === true;
+  const allowConfigOverride = options.allowConfigOverride === true;
+  const hostDefaultPrefix =
+    typeof options.defaultSystemPromptPrefix === "string" && options.defaultSystemPromptPrefix.trim()
+      ? options.defaultSystemPromptPrefix.trim()
+      : null;
 
   const baseProperties: Record<string, unknown> = {
     task: { type: "string", description: "Prompt/task body for the child agent" },
@@ -74,7 +83,9 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
       type: "string",
       description: "Optional specialist definition name resolved via definitionLookup",
     },
-    definition_ref: { type: "string", description: "Optional versioned definition_ref override" },
+    ...(allowDefinitionRefOverride
+      ? { definition_ref: { type: "string", description: "Optional versioned definition_ref override" } }
+      : {}),
     system_prompt: { type: "string", description: "Optional system prompt for the child agent" },
     system_prompt_prefix: { type: "string", description: "Optional prefix prepended to system prompt" },
     max_rounds: { type: "integer", description: "Optional max rounds limit for the child agent" },
@@ -96,7 +107,6 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
           },
         }
       : {}),
-    config: { type: "object", description: "Optional extra descriptor config fields" },
   };
 
   const definition: ToolDefinition = {
@@ -147,6 +157,8 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
       "event_subscriptions",
       "tools",
       "skills",
+      "skills_dir",
+      "system_prompt",
       "system_prompt_prefix",
       "child_spec",
       "specialist_definition",
@@ -154,9 +166,21 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
       "definition",
       "max_active_children",
       "auto_close",
+      "model",
+      "max_tokens",
+      "max_tokens_per_run",
+      "temperature",
+      "response_format",
+      "reason",
+      "max_rounds",
+      "output_schema",
+      "name",
     ]);
     const rawExtraCfg =
-      args.config && typeof args.config === "object" && !Array.isArray(args.config)
+      allowConfigOverride &&
+      args.config &&
+      typeof args.config === "object" &&
+      !Array.isArray(args.config)
         ? (args.config as Record<string, unknown>)
         : {};
     const extraCfg: Record<string, unknown> = {};
@@ -171,12 +195,40 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
         : parentMaxDepth;
 
     const autoClose = args.auto_close === true;
-    const parentAllowedTools = Array.isArray(parentCfg.tools)
+    const cfgAllowedTools = Array.isArray(parentCfg.tools)
       ? new Set(parentCfg.tools.filter((t): t is string => typeof t === "string"))
-      : (toolCtx.effectiveTools ?? null);
-    const parentAllowedSkills = Array.isArray(parentCfg.skills)
-      ? new Set(parentCfg.skills.filter((s): s is string => typeof s === "string"))
       : null;
+    const ctxAllowedTools = toolCtx.effectiveTools ?? null;
+    let parentAllowedTools: Set<string> | null = null;
+    if (cfgAllowedTools !== null && ctxAllowedTools !== null) {
+      parentAllowedTools = new Set([...cfgAllowedTools].filter((t) => ctxAllowedTools.has(t)));
+    } else if (cfgAllowedTools !== null) {
+      parentAllowedTools = cfgAllowedTools;
+    } else if (ctxAllowedTools !== null) {
+      parentAllowedTools = new Set(ctxAllowedTools);
+    }
+    let rawParentSkills: unknown = parentCfg.skills;
+    if (rawParentSkills == null && parentCfg.child_spec && typeof parentCfg.child_spec === "object") {
+      rawParentSkills = (parentCfg.child_spec as Record<string, unknown>).skills;
+    }
+    const parentAllowedSkills = Array.isArray(rawParentSkills)
+      ? new Set(
+          rawParentSkills
+            .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+            .map((s) => s.trim()),
+        )
+      : null;
+
+    const callerCleanPrefix =
+      typeof args.system_prompt_prefix === "string" && args.system_prompt_prefix.trim()
+        ? args.system_prompt_prefix.trim()
+        : null;
+    const effHostAndCallerPrefix =
+      hostDefaultPrefix !== null
+        ? callerCleanPrefix !== null && callerCleanPrefix !== hostDefaultPrefix
+          ? `${hostDefaultPrefix}\n\n${callerCleanPrefix}`
+          : hostDefaultPrefix
+        : callerCleanPrefix;
 
     let childDesc: RuntimeDescriptor;
     let effectiveCancelProp: CancelPropagation =
@@ -208,15 +260,27 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
         definitionName: defName,
         name: typeof args.name === "string" ? args.name : null,
         systemPrompt: typeof args.system_prompt === "string" ? args.system_prompt : null,
+        systemPromptPrefix:
+          effHostAndCallerPrefix !== null
+            ? effHostAndCallerPrefix
+            : typeof args.system_prompt_prefix === "string"
+              ? args.system_prompt_prefix
+              : null,
         tools: Array.isArray(args.tools) ? (args.tools as string[]) : null,
         skills: Array.isArray(args.skills) ? (args.skills as string[]) : null,
         maxRounds: typeof args.max_rounds === "number" ? args.max_rounds : null,
         thinking: typeof args.thinking === "boolean" ? args.thinking : null,
+        outputSchema:
+          args.output_schema && typeof args.output_schema === "object" && !Array.isArray(args.output_schema)
+            ? (args.output_schema as Record<string, unknown>)
+            : null,
         autoClose: typeof args.auto_close === "boolean" ? args.auto_close : null,
       });
       let defTools = merged.tools ? [...merged.tools] : null;
       let defSkills = merged.skills ? [...merged.skills] : null;
-      if (!resolved.independentTools) {
+      const toolsIndependent = Boolean(resolved.independentTools && resolved.tools !== null);
+      const skillsIndependent = Boolean(resolved.independentTools && resolved.skills !== null);
+      if (!toolsIndependent) {
         if (defTools !== null && parentAllowedTools !== null) {
           const extra = defTools.filter((t) => !parentAllowedTools.has(t)).sort();
           if (extra.length > 0) {
@@ -228,6 +292,8 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
         } else if (defTools === null && parentAllowedTools !== null) {
           defTools = [...parentAllowedTools];
         }
+      }
+      if (!skillsIndependent) {
         if (defSkills !== null && parentAllowedSkills !== null) {
           const extraSk = defSkills.filter((s) => !parentAllowedSkills.has(s)).sort();
           if (extraSk.length > 0) {
@@ -262,8 +328,8 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
         }
       }
       const nextConfig: Record<string, unknown> = {
-        ...baseDesc.config,
         ...extraCfg,
+        ...baseDesc.config,
         specialist_definition: defName,
         specialist_definition_aliases: [...aliasSet].sort(compareCodePoints),
         ...(typeof args.name === "string" && args.name.trim()
@@ -278,8 +344,8 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
         max_rounds: merged.max_rounds,
         ...(merged.model ? { model: merged.model } : {}),
         ...(merged.reason !== null ? { reason: merged.reason } : {}),
-        ...(args.output_schema && typeof args.output_schema === "object" && !Array.isArray(args.output_schema)
-          ? { output_schema: args.output_schema }
+        ...(merged.output_schema && typeof merged.output_schema === "object" && !Array.isArray(merged.output_schema)
+          ? { output_schema: merged.output_schema }
           : {}),
         agent_depth: parentAgentDepth + 1,
         max_agent_depth: requestedMaxDepth,
@@ -294,10 +360,10 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
         delete nextConfig.auto_close;
       }
       delete nextConfig.event_subscriptions;
-      // Never allow caller args.definition_ref to overwrite an explicit resolved.descriptor.definition_ref.
+      // Never allow untrusted args.definition_ref to override definition_ref unless explicitly opted in.
       const effDefRef = resolved.descriptor
         ? resolved.descriptor.definition_ref
-        : typeof args.definition_ref === "string" && args.definition_ref
+        : allowDefinitionRefOverride && typeof args.definition_ref === "string" && args.definition_ref
           ? args.definition_ref
           : baseDesc.definition_ref;
       childDesc = validateRuntimeDescriptor({
@@ -314,13 +380,12 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
     } else if (options.defaultDescriptorBuilder) {
       childDesc = options.defaultDescriptorBuilder(parentDesc, args);
     } else {
+      const effPrefix = effHostAndCallerPrefix;
       const nextConfig: Record<string, unknown> = {
         ...extraCfg,
         ...(typeof args.name === "string" && args.name.trim() ? { name: args.name.trim() } : {}),
         ...(typeof args.system_prompt === "string" ? { system_prompt: args.system_prompt } : {}),
-        ...(typeof args.system_prompt_prefix === "string"
-          ? { system_prompt_prefix: args.system_prompt_prefix }
-          : {}),
+        ...(effPrefix !== null ? { system_prompt_prefix: effPrefix } : {}),
         ...(typeof args.max_rounds === "number" && Number.isInteger(args.max_rounds) && args.max_rounds > 0
           ? { max_rounds: args.max_rounds }
           : {}),
@@ -384,7 +449,7 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
         schema_version: 2,
         kind: "agent",
         definition_ref:
-          typeof args.definition_ref === "string" && args.definition_ref
+          allowDefinitionRefOverride && typeof args.definition_ref === "string" && args.definition_ref
             ? args.definition_ref
             : parentDesc.definition_ref,
         model_profile_ref: parentDesc.model_profile_ref,
@@ -584,6 +649,22 @@ export function createMessageAgentTool(options: { runtime: Runtime; defaultCoale
       if (!targetRef) {
         throw new RuntimeRequestError("invalid_options", "target_session_id");
       }
+      if (String(callerRow.session_kind) !== "agent") {
+        throw new RuntimeRequestError("forbidden", "execution_role_forbids_message_agent");
+      }
+      try {
+        const cDesc = JSON.parse(String(callerRow.descriptor_json ?? "{}")) as {
+          config?: Record<string, unknown>;
+        };
+        if (cDesc.config && "workflow_node" in cDesc.config) {
+          throw new RuntimeRequestError("forbidden", "execution_role_forbids_message_agent");
+        }
+      } catch (err) {
+        if (err instanceof RuntimeRequestError) throw err;
+      }
+      if (targetSid === callerSid) {
+        throw new RuntimeRequestError("forbidden", "cannot send message to own session");
+      }
       const msg = args.message;
       if (msg === undefined || msg === null || String(msg).trim() === "") {
         throw new RuntimeRequestError("invalid_options", "message is required for action=send");
@@ -728,12 +809,85 @@ export function createMessageAgentTool(options: { runtime: Runtime; defaultCoale
         };
       }
 
-      const receipt = await runtime.client.send(targetRef!, msg, {
+      // Parent -> direct child agent adjacency & session-kind authorization.
+      const targetRow = await runtime.port.authorizeSession(targetRef!, actor);
+      if (
+        String(targetRow.parent_session_id ?? "") !== callerSid ||
+        String(targetRow.session_kind) !== "agent"
+      ) {
+        throw new RuntimeRequestError(
+          "forbidden",
+          "message_agent target_session_id must be 'parent' or a direct agent child session",
+        );
+      }
+      try {
+        const tDesc = JSON.parse(String(targetRow.descriptor_json ?? "{}")) as {
+          config?: Record<string, unknown>;
+        };
+        if (tDesc.config && "workflow_node" in tDesc.config) {
+          throw new RuntimeRequestError(
+            "forbidden",
+            "message_agent target_session_id must be 'parent' or a direct agent child session",
+          );
+        }
+      } catch (err) {
+        if (err instanceof RuntimeRequestError) throw err;
+      }
+
+      const envelope = `[SYSTEM · AGENT_MESSAGE · from=${callerSid}]\n${String(msg)}`;
+      let existingRoutesToCaller = false;
+      if (typeof targetRow.result_route_json === "string" && targetRow.result_route_json) {
+        try {
+          const parsedRoute = JSON.parse(targetRow.result_route_json) as {
+            target?: { session_id?: string };
+          };
+          existingRoutesToCaller = parsedRoute.target?.session_id === callerSid;
+        } catch {
+          existingRoutesToCaller = false;
+        }
+      }
+      const replyRoute = existingRoutesToCaller
+        ? undefined
+        : {
+            target: createTargetRef(store.storeId, callerSid),
+            result_kind: "agent_result" as const,
+          };
+
+      const receipt = await runtime.client.send(targetRef!, envelope, {
         messageId,
         actor,
         priority,
         wake: true,
+        ...(replyRoute ? { replyRoute } : {}),
       });
+      // Non-root parent -> child: stamp has_async_waits on caller's result_route_json under epoch fencing.
+      if (callerParentSid !== null) {
+        const now = nowSql(store.db.dialect);
+        await store.db.transaction(async (tx) => {
+          const crow = await lockSessionRow(tx, store.t.sessions, callerSid);
+          if (
+            !crow ||
+            String(crow.execution_state) !== "running" ||
+            (toolCtx.ownerEpoch != null && asInt(crow.owner_epoch) !== Math.trunc(toolCtx.ownerEpoch))
+          ) {
+            throw new SessionLeaseLost(callerSid);
+          }
+          if (typeof crow.result_route_json === "string" && crow.result_route_json) {
+            try {
+              const route = JSON.parse(crow.result_route_json) as Record<string, unknown>;
+              if (!route.has_async_waits) {
+                route.has_async_waits = true;
+                await tx.execute(
+                  `UPDATE ${store.t.sessions} SET result_route_json=?,updated_at=${now} WHERE session_id=?`,
+                  [canonicalJson(route), callerSid],
+                );
+              }
+            } catch {
+              // ignore malformed route
+            }
+          }
+        });
+      }
       toolCtx.messagedTargets?.add(targetSid);
       return {
         target_session_id: targetSid,

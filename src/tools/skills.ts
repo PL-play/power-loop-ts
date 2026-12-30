@@ -161,10 +161,25 @@ export function getDefaultSkillLoader(): SkillLoader {
   return new SkillLoader();
 }
 
+function getSessionAllowedSkills(): Set<string> | null {
+  const cfg = getToolRuntimeContext()?.descriptor?.config as Record<string, unknown> | undefined;
+  if (!cfg || typeof cfg !== "object") return null;
+  let raw = cfg.skills;
+  if (raw == null && cfg.child_spec && typeof cfg.child_spec === "object") {
+    raw = (cfg.child_spec as Record<string, unknown>).skills;
+  }
+  if (!Array.isArray(raw)) return null;
+  return new Set(raw.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim()));
+}
+
 export const runLoadSkill: ToolHandler = (args) => {
   try {
     const name = String(args.name ?? "").trim();
     if (!name) return "Error: name is required";
+    const allowedSkills = getSessionAllowedSkills();
+    if (allowedSkills !== null && !allowedSkills.has(name)) {
+      return `Error: Skill '${name}' is not allowed in this session.`;
+    }
     const ctxSkillsDir = getToolRuntimeContext()?.config?.skillsDir;
     const loader = ctxSkillsDir ? new SkillLoader(ctxSkillsDir) : getDefaultSkillLoader();
     return loader.getContent(name);
@@ -179,6 +194,10 @@ export function registerSkillTools(registry: ToolRegistry, skillsDir?: string | 
     try {
       const name = String(args.name ?? "").trim();
       if (!name) return "Error: name is required";
+      const allowedSkills = getSessionAllowedSkills();
+      if (allowedSkills !== null && !allowedSkills.has(name)) {
+        return `Error: Skill '${name}' is not allowed in this session.`;
+      }
       return (loader ?? getDefaultSkillLoader()).getContent(name);
     } catch (err) {
       return `Error: ${err instanceof Error ? err.message : String(err)}`;

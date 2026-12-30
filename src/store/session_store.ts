@@ -77,6 +77,35 @@ export interface NoteRow {
   expires_at: number | null;
 }
 
+/** Strip literal NUL (`\x00`) bytes so PostgreSQL 16 UTF-8 TEXT columns never reject rows. */
+export function stripNulString(v: string | null | undefined): string | null {
+  if (v === undefined || v === null) return null;
+  return v.includes("\0") ? v.replace(/\0/g, "") : v;
+}
+
+/** Recursively strip `\x00` from all strings/keys before JSON serialization so PG 16 `::jsonb` never throws `22P05` on `\u0000`. */
+export function stripNulDeep<T>(value: T): T {
+  if (typeof value === "string") {
+    return (value.includes("\0") ? value.replace(/\0/g, "") : value) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => stripNulDeep(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const cleanK = k.includes("\0") ? k.replace(/\0/g, "") : k;
+      out[cleanK] = stripNulDeep(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+function safeCanonicalJson(value: unknown): string {
+  return canonicalJson(stripNulDeep(value));
+}
+
 function stateKeyPrefixSql(dialect: DialectName, prefix: string, col = "state_key"): string {
   if (dialect === "postgres") {
     return `${col} LIKE '${prefix}%'`;
@@ -349,13 +378,13 @@ export class SessionStore {
       sessionId,
       msg.seq,
       msg.role,
-      msg.name ?? null,
-      msg.content ?? null,
-      msg.toolCalls ? canonicalJson(msg.toolCalls) : null,
-      msg.toolCallId ?? null,
+      stripNulString(msg.name),
+      stripNulString(msg.content),
+      msg.toolCalls ? safeCanonicalJson(msg.toolCalls) : null,
+      stripNulString(msg.toolCallId),
       msg.roundIndex ?? null,
       msg.state ?? "active",
-      msg.meta ? canonicalJson(msg.meta) : null,
+      msg.meta ? safeCanonicalJson(msg.meta) : null,
       msg.sendIndex ?? null,
     ];
     if (msg.ownerEpoch != null) {
@@ -466,12 +495,13 @@ export class SessionStore {
       ["session_id", "state_key"],
       ["value_json", "updated_at"],
     ).replace("VALUES (?,?,?,?)", `VALUES (?,?,?,${now})`);
+    const encodedValue = safeCanonicalJson(value);
     if (options?.ownerEpoch != null) {
       const epoch = Math.trunc(options.ownerEpoch);
       const runFenced = async (tx: SqlExecutor): Promise<void> => {
         const srow = await lockSessionRow(tx as Transaction, this.t.sessions, sessionId);
         this.assertOwnerEpochRow(sessionId, srow, epoch);
-        await tx.execute(sql, [sessionId, stateKey, canonicalJson(value)]);
+        await tx.execute(sql, [sessionId, stateKey, encodedValue]);
       };
       if (writer === this.db) {
         await this.db.transaction(runFenced);
@@ -480,7 +510,7 @@ export class SessionStore {
       }
       return;
     }
-    await writer.execute(sql, [sessionId, stateKey, canonicalJson(value)]);
+    await writer.execute(sql, [sessionId, stateKey, encodedValue]);
   }
 
   async deleteRuntimeState(
@@ -664,8 +694,8 @@ export class SessionStore {
         [
           sessionId,
           si,
-          canonicalJson(options.content),
-          options.renderedText,
+          safeCanonicalJson(options.content),
+          stripNulString(options.renderedText) ?? "",
           options.sourceSeqLo ?? null,
           options.sourceSeqHi ?? null,
           si,
@@ -734,8 +764,8 @@ export class SessionStore {
         [
           sessionId,
           si,
-          canonicalJson(options.content),
-          options.renderedText ?? null,
+          safeCanonicalJson(options.content),
+          stripNulString(options.renderedText),
           options.sourceSeqLo ?? null,
           options.sourceSeqHi ?? null,
           compactFrom,
@@ -1024,7 +1054,7 @@ export class SessionStore {
         session_id: sessionId,
         timer_id: timerId,
         due_at: Math.trunc(dueAtMs),
-        note: options.note ?? "",
+        note: stripNulString(options.note) ?? "",
         status: "armed",
         interval_s: intervalS,
         fire_count: 0,

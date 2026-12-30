@@ -57,6 +57,8 @@ export class CapacityError extends RuntimeRequestError {
 }
 
 export class WaitTimeout extends PowerLoopError {
+  readonly code = "wait_timeout" as const;
+
   constructor(message = "wait timed out") {
     super(message);
   }
@@ -83,6 +85,7 @@ export class StoreSchemaError extends PowerLoopError {
 }
 
 export class SessionLeaseLost extends PowerLoopError {
+  readonly code = "session_lease_lost" as const;
   readonly sessionId: string;
 
   constructor(sessionId: string) {
@@ -92,6 +95,7 @@ export class SessionLeaseLost extends PowerLoopError {
 }
 
 export class SessionBusy extends PowerLoopError {
+  readonly code = "session_busy" as const;
   readonly sessionId: string;
 
   constructor(sessionId: string) {
@@ -101,6 +105,8 @@ export class SessionBusy extends PowerLoopError {
 }
 
 export class CancellationRequested extends PowerLoopError {
+  readonly code = "cancelled" as const;
+
   constructor(reason = "cancelled") {
     super(reason);
   }

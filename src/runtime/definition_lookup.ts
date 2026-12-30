@@ -145,7 +145,14 @@ export function mergeResolvedDefinition(
       throw new RuntimeRequestError("invalid_options", "system_prompt_prefix must be a string");
     }
     const overridePrefix = options.systemPromptPrefix.trim() || null;
-    prefix = overridePrefix;
+    if (resPrefix !== null) {
+      prefix =
+        overridePrefix !== null && overridePrefix !== resPrefix
+          ? `${resPrefix}\n\n${overridePrefix}`
+          : resPrefix;
+    } else {
+      prefix = overridePrefix;
+    }
     body = [resSp, callerSp].filter(Boolean).join("\n\n");
     if (!body && prefix !== null) {
       body = prefix;
@@ -253,7 +260,7 @@ export function mergeResolvedDefinition(
     system_prompt: body,
     system_prompt_prefix: prefix,
     tools: effTools,
-    independent_tools: Boolean(resolved.independentTools),
+    independent_tools: Boolean(resolved.independentTools && resolved.tools !== null),
     skills: effSkills,
     max_rounds: effMaxRounds,
     max_tokens: effMaxTokens,

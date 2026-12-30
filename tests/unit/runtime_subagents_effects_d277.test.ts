@@ -236,7 +236,7 @@ describe("Phase 3 Runtime, Subagents, Managed Effects & Design 277 Subtree Subsc
 
     factory.register("parent.agent@215", () => {
       const reg = new ToolRegistry();
-      const spawnTool = createSpawnAgentTool({ runtime: rt });
+      const spawnTool = createSpawnAgentTool({ runtime: rt, allowDefinitionRefOverride: true });
       const msgTool = createMessageAgentTool({ runtime: rt });
       reg.register(spawnTool.definition, spawnTool.handler);
       reg.register(msgTool.definition, msgTool.handler);

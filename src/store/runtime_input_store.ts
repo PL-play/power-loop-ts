@@ -67,7 +67,7 @@ import {
   resolveSendProjections,
   updateFoldStats,
 } from "./projection_fold.js";
-import type { SessionStore } from "./session_store.js";
+import { type SessionStore, stripNulDeep, stripNulString } from "./session_store.js";
 
 export const SOFT_PENDING_LIMIT = 100;
 export const HARD_PENDING_LIMIT = 1024;
@@ -224,6 +224,23 @@ export interface PendingProjection {
 }
 
 export type RepairMode = "heal_broken" | "fold_tools_to_text" | "compact";
+
+export interface SetLifecycleOptions {
+  actor: TrustedActor;
+  inflight?: "abort" | "drain";
+  subtree?: "none" | "linked" | "all";
+  reason?: string | null;
+}
+
+export interface SetLifecycleResult {
+  target: TargetRef;
+  lifecycle: "open" | "suspended" | "closed";
+  execution_state: ExecutionState;
+  need_wake: boolean;
+  stopped_running_session_ids: string[];
+  updated_descendant_ids: string[];
+  voided_pending_inputs: number;
+}
 
 export interface RepairResult {
   target: TargetRef;
@@ -914,7 +931,8 @@ export class RuntimeInputStore {
     }
     this.checkStore(target);
     const ref = createInputRef(target.store_id, target.session_id, options.messageId);
-    const content = canonicalJson(body);
+    const cleanBody = stripNulDeep(body);
+    const content = canonicalJson(cleanBody);
     const metaObj: Record<string, unknown> = Object.assign(Object.create(null), {
       accepted_protocol: PROTOCOL_VERSION,
     });
@@ -924,9 +942,9 @@ export class RuntimeInputStore {
         if (k !== "accepted_protocol" && k !== "max_rounds") metaObj[k] = v;
       }
     }
-    const metaJson = canonicalJson(metaObj);
+    const metaJson = canonicalJson(stripNulDeep(metaObj));
     const contentBytes = Buffer.byteLength(content, "utf8") + Buffer.byteLength(metaJson, "utf8");
-    const digest = requestHash(target, body, priority, options.maxRounds ?? null);
+    const digest = requestHash(target, cleanBody, priority, options.maxRounds ?? null);
     return { ref, digest, content, metaJson, contentBytes, wakeInt, priority, kind, isPublic };
   }
 
@@ -959,6 +977,7 @@ export class RuntimeInputStore {
       wake?: boolean;
       replyToSessionId?: string | null;
       replyResultKind?: ResultKind | null;
+      replyRoute?: { target: TargetRef; result_kind: ResultKind } | null;
       public?: boolean;
       maxRounds?: number | null;
       meta?: Record<string, unknown> | null;
@@ -969,12 +988,23 @@ export class RuntimeInputStore {
     const now = nowSql(this.db.dialect);
     const pi = pInt(this.db.dialect);
     const deadlineMs = options.deadlineMs ?? null;
+    const replyRouteJson = options.replyRoute
+      ? canonicalJson({
+          target: options.replyRoute.target,
+          result_kind: options.replyRoute.result_kind,
+          input_ref: v.ref,
+        })
+      : null;
+    const effReplyToSid = options.replyRoute?.target.session_id ?? options.replyToSessionId ?? null;
+    const effReplyKind = options.replyRoute?.result_kind ?? options.replyResultKind ?? null;
 
     try {
       const fastResult = await this.db.transaction(async (tx) => {
         let newVer: number | null = null;
         if (this.db.dialect === "mysql") {
           const actorSid = options.actor.session_id;
+          const routeSetSql = replyRouteJson !== null ? "result_route_json=?," : "";
+          const routeParams = replyRouteJson !== null ? [replyRouteJson] : [];
           const updated = await tx.execute(
             `UPDATE ${this.s} SET ` +
               "inbox_version=inbox_version+1," +
@@ -983,6 +1013,7 @@ export class RuntimeInputStore {
               "wake_pending_count=wake_pending_count+?," +
               "pending_count=pending_count+1," +
               "pending_bytes=pending_bytes+?," +
+              routeSetSql +
               "execution_state=CASE WHEN execution_state='idle' AND ?=1 THEN 'queued' ELSE execution_state END," +
               `updated_at=${now} ` +
               "WHERE session_id=? AND tenant_id=? AND principal_id=? " +
@@ -995,6 +1026,7 @@ export class RuntimeInputStore {
               v.wakeInt,
               v.wakeInt,
               v.contentBytes,
+              ...routeParams,
               v.wakeInt,
               target.session_id,
               options.actor.tenant_id,
@@ -1022,8 +1054,8 @@ export class RuntimeInputStore {
               v.kind,
               v.priority,
               v.wakeInt,
-              options.replyToSessionId ?? null,
-              options.replyResultKind ?? null,
+              effReplyToSid,
+              effReplyKind,
               v.content,
               v.contentBytes,
               v.metaJson,
@@ -1045,6 +1077,8 @@ export class RuntimeInputStore {
         } else {
           const actorSid = options.actor.session_id;
           const pt = pText(this.db.dialect);
+          const routeSetSql = replyRouteJson !== null ? "result_route_json=?," : "";
+          const routeParams = replyRouteJson !== null ? [replyRouteJson] : [];
           const row = await tx.fetchone(
             `UPDATE ${this.s} SET ` +
               "inbox_version=inbox_version+1," +
@@ -1053,6 +1087,7 @@ export class RuntimeInputStore {
               "wake_pending_count=wake_pending_count+?," +
               "pending_count=pending_count+1," +
               "pending_bytes=pending_bytes+?," +
+              routeSetSql +
               "execution_state=CASE WHEN execution_state='idle' AND ?=1 THEN 'queued' ELSE execution_state END," +
               `updated_at=${now} ` +
               "WHERE session_id=? AND tenant_id=? AND principal_id=? " +
@@ -1066,6 +1101,7 @@ export class RuntimeInputStore {
               v.wakeInt,
               v.wakeInt,
               v.contentBytes,
+              ...routeParams,
               v.wakeInt,
               target.session_id,
               options.actor.tenant_id,
@@ -1100,8 +1136,8 @@ export class RuntimeInputStore {
             v.kind,
             v.priority,
             v.wakeInt,
-            options.replyToSessionId ?? null,
-            options.replyResultKind ?? null,
+            effReplyToSid,
+            effReplyKind,
             v.content,
             v.contentBytes,
             v.metaJson,
@@ -1535,6 +1571,7 @@ export class RuntimeInputStore {
       priority?: Priority;
       deadlineMs?: number | null;
       kind?: string;
+      replyRoute?: { target: TargetRef; result_kind: ResultKind } | null;
       public?: boolean;
       canExecute?: (descriptor: RuntimeDescriptor) => boolean;
     },
@@ -1549,6 +1586,15 @@ export class RuntimeInputStore {
     const now = nowSql(this.db.dialect);
     const pi = pInt(this.db.dialect);
     const deadlineMs = options.deadlineMs ?? null;
+    const replyRouteJson = options.replyRoute
+      ? canonicalJson({
+          target: options.replyRoute.target,
+          result_kind: options.replyRoute.result_kind,
+          input_ref: v.ref,
+        })
+      : null;
+    const effReplyToSid = options.replyRoute?.target.session_id ?? null;
+    const effReplyKind = options.replyRoute?.result_kind ?? null;
 
     // Try fused 1-tx accept + claim on idle session with 0 pending items (3 SQL on SQLite/PG).
     let fused: { receipt: Receipt; batch: ClaimedBatch } | null = null;
@@ -1596,10 +1642,13 @@ export class RuntimeInputStore {
               ? String(srow.next_descriptor_hash)
               : String(srow.descriptor_hash);
 
+          const routeSetSql = replyRouteJson !== null ? "result_route_json=?," : "";
+          const routeParams = replyRouteJson !== null ? [replyRouteJson] : [];
           await tx.execute(
             `UPDATE ${this.s} SET execution_state='running',owner_node_id=?,owner_boot_id=?,` +
               `owner_lease_until_ms=${now}+?,owner_epoch=?,send_index=?,next_seq=?,` +
               "inbox_version=?,wake_inbox_seq=wake_inbox_seq+1,cancel_by=NULL,cancel_reason=NULL," +
+              routeSetSql +
               "descriptor_json=?,descriptor_hash=?,next_descriptor_json=NULL,next_descriptor_hash=NULL," +
               `updated_at=${now} WHERE session_id=?`,
             [
@@ -1610,6 +1659,7 @@ export class RuntimeInputStore {
               sendIndex,
               nextSeq,
               newInboxVer,
+              ...routeParams,
               effDescJson,
               effDescHash,
               target.session_id,
@@ -1618,11 +1668,14 @@ export class RuntimeInputStore {
         } else {
           const actorSid = options.actor.session_id;
           const pt = pText(this.db.dialect);
+          const routeSetSql = replyRouteJson !== null ? "result_route_json=?," : "";
+          const routeParams = replyRouteJson !== null ? [replyRouteJson] : [];
           srow = await tx.fetchone(
             `UPDATE ${this.s} SET execution_state='running',owner_node_id=?,owner_boot_id=?,` +
               `owner_lease_until_ms=${now}+?,owner_epoch=owner_epoch+1,send_index=send_index+1,` +
               "next_seq=CASE WHEN session_kind='workflow_driver' THEN next_seq ELSE next_seq+1 END," +
               "inbox_version=inbox_version+1,wake_inbox_seq=wake_inbox_seq+1,cancel_by=NULL,cancel_reason=NULL," +
+              routeSetSql +
               "descriptor_json=COALESCE(next_descriptor_json,descriptor_json)," +
               "descriptor_hash=COALESCE(next_descriptor_hash,descriptor_hash)," +
               "next_descriptor_json=NULL,next_descriptor_hash=NULL," +
@@ -1638,6 +1691,7 @@ export class RuntimeInputStore {
               options.nodeId,
               options.bootId,
               ttlMs,
+              ...routeParams,
               target.session_id,
               options.actor.tenant_id,
               options.actor.principal_id,
@@ -1666,15 +1720,17 @@ export class RuntimeInputStore {
         await tx.execute(
           `INSERT INTO ${this.q} (` +
             "session_id,item_id,inbox_version,kind,priority,wake,status," +
-            "content_json,content_bytes,meta_json,request_hash," +
+            "reply_to_session_id,reply_result_kind,content_json,content_bytes,meta_json,request_hash," +
             "created_at,expires_at,delivered_at,delivered_seq,delivered_send_index" +
-            `) VALUES (?,?,?,?,?,1,'delivered',?,?,?,?,${now},?,${now},?,?)`,
+            `) VALUES (?,?,?,?,?,1,'delivered',?,?,?,?,?,?,${now},?,${now},?,?)`,
           [
             target.session_id,
             v.ref.message_id,
             newInboxVer,
             v.kind,
             v.priority,
+            effReplyToSid,
+            effReplyKind,
             v.content,
             v.contentBytes,
             v.metaJson,
@@ -1726,7 +1782,10 @@ export class RuntimeInputStore {
           depth: asInt(srow.depth),
           startInputMessageId:
             srow.start_input_message_id == null ? null : String(srow.start_input_message_id),
-          resultRoute: parseOptionalJson(srow.result_route_json),
+          resultRoute:
+            replyRouteJson !== null
+              ? parseOptionalJson(replyRouteJson)
+              : parseOptionalJson(srow.result_route_json),
           foldStatsJson: srow.fold_stats_json == null ? null : String(srow.fold_stats_json),
           inboxVersion: newInboxVer,
           cancelSeq: asInt(srow.cancel_seq),
@@ -2300,8 +2359,8 @@ export class RuntimeInputStore {
           sid,
           batch.sendIndex,
           prow.kind,
-          canonicalJson(prow.content),
-          prow.renderedText,
+          canonicalJson(stripNulDeep(prow.content)),
+          stripNulString(prow.renderedText),
           proj.sourceSeqLo,
           proj.sourceSeqHi,
           batch.sendIndex,
@@ -2342,7 +2401,7 @@ export class RuntimeInputStore {
       const curMeta = tryParseOptionalJson<Record<string, unknown>>(existing.meta_json) ?? {};
       const merged: Record<string, unknown> = { ...curMeta, ...metaPatch };
       await tx.execute(`UPDATE ${this.m} SET meta_json=? WHERE session_id=? AND seq=?`, [
-        canonicalJson(merged),
+        canonicalJson(stripNulDeep(merged)),
         sid,
         assistantSeq,
       ]);
@@ -2431,7 +2490,7 @@ export class RuntimeInputStore {
             if (!isHappyRootComplete) {
               const resultJsonStr =
                 options.structuredOutput !== undefined && options.structuredOutput !== null
-                  ? canonicalJson(options.structuredOutput)
+                  ? canonicalJson(stripNulDeep(options.structuredOutput))
                   : null;
               await tx.execute(
                 `UPDATE ${this.q} SET status='delivered',terminal_status=?,result_seq=?,result_send_index=?,` +
@@ -2443,8 +2502,8 @@ export class RuntimeInputStore {
                   assistantSeq,
                   batch.sendIndex,
                   resultJsonStr,
-                  options.errorCode ?? null,
-                  options.errorDetail ?? null,
+                  stripNulString(options.errorCode),
+                  stripNulString(options.errorDetail),
                   sid,
                   batch.sendIndex,
                 ],
@@ -2475,7 +2534,7 @@ export class RuntimeInputStore {
         }
 
         const cancelledConcurrently =
-          asInt(srow.cancel_seq) > batch.cancelSeq || String(srow.lifecycle) !== "open";
+          asInt(srow.cancel_seq) > batch.cancelSeq || String(srow.lifecycle) === "closing";
         const effStatus: TerminalStatus = cancelledConcurrently ? "cancelled" : status;
         const effCancelBy: string | null =
           effStatus === "cancelled"
@@ -2616,26 +2675,58 @@ export class RuntimeInputStore {
             (childSpecCfg as Record<string, unknown>).auto_close === true);
         const wantAutoCloseCandidate =
           effStatus === "completed" &&
+          String(srow.lifecycle) === "open" &&
           !awaitingContinuation &&
           !isDriver &&
           routeTarget !== undefined &&
           routeResultKind === "agent_result" &&
           deliverToParent &&
           autoCloseFlag &&
-          asInt(srow.wake_pending_count) === 0;
+          asInt(srow.pending_count) === 0;
         if (wantAutoCloseCandidate) {
-          const activeLinkedChild = await tx.fetchone(
-            `SELECT session_id FROM ${this.s} WHERE parent_session_id=? AND cancel_propagation='linked' ` +
-              "AND lifecycle IN ('open','suspended') " +
-              "AND (execution_state IN ('queued','running') OR wake_pending_count>0 " +
-              `OR EXISTS (SELECT 1 FROM ${this.q} q WHERE q.session_id=${this.s}.session_id ` +
-              "AND q.status='waiting_continuation' AND q.terminal_status IS NULL)) LIMIT 1",
-            [sid],
+          // Check entire linked descendant subtree (not just direct children) in 1 query
+          // so an active linked grandchild under an idle linked child blocks auto_close.
+          const treeCandidates = await tx.fetchall(
+            `SELECT s.session_id,s.parent_session_id,s.cancel_propagation,s.lifecycle,s.execution_state,` +
+              "s.wake_pending_count,s.pending_count," +
+              `(SELECT 1 FROM ${this.q} q WHERE q.session_id=s.session_id ` +
+              "AND q.status='waiting_continuation' AND q.terminal_status IS NULL LIMIT 1) AS has_waiting " +
+              `FROM ${this.s} s WHERE s.root_session_id=? AND s.depth>?`,
+            [String(srow.root_session_id), asInt(srow.depth)],
           );
+          const byParent = new Map<string, Row[]>();
+          for (const r of treeCandidates) {
+            const pid = r.parent_session_id == null ? "" : String(r.parent_session_id);
+            const list = byParent.get(pid) ?? [];
+            list.push(r);
+            byParent.set(pid, list);
+          }
+          let hasActiveLinkedDescendant = false;
+          const bfsQueue: string[] = [sid];
+          while (bfsQueue.length > 0 && !hasActiveLinkedDescendant) {
+            const cur = bfsQueue.shift()!;
+            for (const c of byParent.get(cur) ?? []) {
+              if (String(c.cancel_propagation) !== "linked") continue;
+              const cLc = String(c.lifecycle);
+              if (cLc === "open" || cLc === "suspended") {
+                const cExec = String(c.execution_state);
+                if (
+                  cExec === "queued" ||
+                  cExec === "running" ||
+                  asInt(c.wake_pending_count) > 0 ||
+                  c.has_waiting != null
+                ) {
+                  hasActiveLinkedDescendant = true;
+                  break;
+                }
+                bfsQueue.push(String(c.session_id));
+              }
+            }
+          }
           const hasAfterDeliveryTimers = route?.has_timers
             ? await this.store.hasArmedAfterDeliveryTimersTx(tx, sid)
             : false;
-          if (!activeLinkedChild && !hasAfterDeliveryTimers) {
+          if (!hasActiveLinkedDescendant && !hasAfterDeliveryTimers) {
             autoClosed = true;
           }
         }
@@ -2743,7 +2834,8 @@ export class RuntimeInputStore {
                     }
                   : {}),
               };
-              const content = canonicalJson(payload);
+              const cleanPayload = stripNulDeep(payload);
+              const content = canonicalJson(cleanPayload);
               const meta = canonicalJson({ accepted_protocol: PROTOCOL_VERSION });
               const contentBytes = Buffer.byteLength(content, "utf8") + Buffer.byteLength(meta, "utf8");
               if (
@@ -2753,7 +2845,7 @@ export class RuntimeInputStore {
                 deliveryError = "parent_inbox_full";
                 autoClosed = false;
               } else {
-                const reqHash = requestHash(routeTarget, payload, "normal");
+                const reqHash = requestHash(routeTarget, cleanPayload, "normal");
                 const newParentVer = asInt(parentRow.inbox_version) + 1;
                 const flipQueued =
                   parentLc === "open" && String(parentRow.execution_state) === "idle" && wakeInt === 1;
@@ -2815,7 +2907,7 @@ export class RuntimeInputStore {
         ) {
           const resultJsonStr =
             options.structuredOutput !== undefined && options.structuredOutput !== null
-              ? canonicalJson(options.structuredOutput)
+              ? canonicalJson(stripNulDeep(options.structuredOutput))
               : null;
           await tx.execute(
             `UPDATE ${this.q} SET status='delivered',terminal_status=?,cancel_by=?,result_seq=?,result_send_index=?,` +
@@ -2828,8 +2920,8 @@ export class RuntimeInputStore {
               assistantSeq,
               batch.sendIndex,
               resultJsonStr,
-              effErrorCode,
-              effErrorDetail,
+              stripNulString(effErrorCode),
+              stripNulString(effErrorDetail),
               deliveryError,
               sid,
               batch.sendIndex,
@@ -3155,7 +3247,9 @@ export class RuntimeInputStore {
     const onlyLinked = options.onlyLinked ?? true;
     const now = nowSql(this.db.dialect);
 
-    return this.db.transaction(async (tx) => {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        return await this.db.transaction(async (tx) => {
       const rootRow = await this.store.getSession(target.session_id, tx);
       if (!rootRow) throw new RuntimeRequestError("not_found");
       await this.authorizeRow(tx, rootRow, options.actor);
@@ -3234,22 +3328,36 @@ export class RuntimeInputStore {
 
       // Collect ONLY true descendants of target.session_id (never sibling branches!)
       // and respect cancel_propagation='independent' (except workflow_driver).
-      const lockOrder: string[] = [];
+      // Strict Design 217 deep-first lock order: include any intermediate route parents
+      // (depth > targetDepth) referenced by active descendants BEFORE locking target so
+      // parent notifications never invert lock order (D+2 -> D -> D+1).
+      const cancelOrder: string[] = [];
+      const lockCandidates: { sid: string; depth: number; cancel: boolean }[] = [];
       if (scope === "subtree") {
+        const targetDepth = asInt(rootRow.depth);
         const treeRows = await tx.fetchall(
           `SELECT session_id,parent_session_id,depth,session_kind,cancel_propagation,execution_state,result_route_json ` +
             `FROM ${this.s} WHERE root_session_id=? AND depth>? ORDER BY depth ASC, session_id ASC`,
-          [String(rootRow.root_session_id), asInt(rootRow.depth)],
+          [String(rootRow.root_session_id), targetDepth],
         );
         const byParent = new Map<string, Row[]>();
+        const depthBySid = new Map<string, number>();
         for (const r of treeRows) {
+          const rSid = String(r.session_id);
+          depthBySid.set(rSid, asInt(r.depth));
           const pid = r.parent_session_id == null ? "" : String(r.parent_session_id);
           const list = byParent.get(pid) ?? [];
           list.push(r);
           byParent.set(pid, list);
         }
         const queue: string[] = [target.session_id];
-        const allReachable: { sid: string; depth: number; execState: string; hasRewakeKeys: boolean }[] = [];
+        const allReachable: {
+          sid: string;
+          depth: number;
+          execState: string;
+          hasRewakeKeys: boolean;
+          routeTargetSid: string | null;
+        }[] = [];
         while (queue.length > 0) {
           const parentSid = queue.shift()!;
           for (const child of byParent.get(parentSid) ?? []) {
@@ -3261,11 +3369,14 @@ export class RuntimeInputStore {
             }
             queue.push(cSid);
             const cRoute = tryParseOptionalJson<Record<string, unknown>>(child.result_route_json);
+            const rt = cRoute?.target as Record<string, unknown> | undefined;
+            const rtSid = typeof rt?.session_id === "string" ? rt.session_id : null;
             allReachable.push({
               sid: cSid,
               depth: asInt(child.depth),
               execState: String(child.execution_state),
               hasRewakeKeys: hasRewakeOrTrackingKeys(cRoute),
+              routeTargetSid: rtSid,
             });
           }
         }
@@ -3308,18 +3419,41 @@ export class RuntimeInputStore {
             d.hasRewakeKeys ||
             suspendedWithWaits.has(d.sid),
         );
-        activeDescendants.sort((a, b) =>
+        const activeSidSet = new Set(activeDescendants.map((d) => d.sid));
+        const extraParents = new Map<string, number>();
+        for (const d of activeDescendants) {
+          const rtSid = d.routeTargetSid;
+          if (rtSid && rtSid !== target.session_id && !activeSidSet.has(rtSid)) {
+            const rtDepth = depthBySid.get(rtSid);
+            if (rtDepth !== undefined && rtDepth > targetDepth) {
+              extraParents.set(rtSid, rtDepth);
+            }
+          }
+          lockCandidates.push({ sid: d.sid, depth: d.depth, cancel: true });
+        }
+        for (const [pSid, pDepth] of extraParents.entries()) {
+          lockCandidates.push({ sid: pSid, depth: pDepth, cancel: false });
+        }
+        lockCandidates.sort((a, b) =>
           b.depth !== a.depth ? b.depth - a.depth : a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0,
         );
-        for (const d of activeDescendants) {
-          lockOrder.push(d.sid);
+      }
+      lockCandidates.push({ sid: target.session_id, depth: asInt(rootRow.depth), cancel: true });
+
+      const lockedRows = new Map<string, Row>();
+      for (const item of lockCandidates) {
+        const srow = await lockSessionRow(tx, this.s, item.sid);
+        if (srow) {
+          lockedRows.set(item.sid, srow);
+        }
+        if (item.cancel) {
+          cancelOrder.push(item.sid);
         }
       }
-      lockOrder.push(target.session_id);
 
       let targetState = "cancelled";
       const cancelledRunningSessionIds: string[] = [];
-      const lockOrderSet = new Set(lockOrder);
+      const cancelOrderSet = new Set(cancelOrder);
       const pendingParentNotifications: {
         childSid: string;
         childTarget: TargetRef;
@@ -3331,8 +3465,8 @@ export class RuntimeInputStore {
         effCancelBy: string;
       }[] = [];
 
-      for (const sid of lockOrder) {
-        const srow = await lockSessionRow(tx, this.s, sid);
+      for (const sid of cancelOrder) {
+        const srow = lockedRows.get(sid);
         if (!srow) continue;
         const effCancelBy = sid === target.session_id ? cancelBy : "subtree";
         const voided = await tx.execute(
@@ -3392,7 +3526,7 @@ export class RuntimeInputStore {
               routeTarget &&
               routeResultKind &&
               routeInputRef &&
-              !lockOrderSet.has(routeTarget.session_id)
+              !cancelOrderSet.has(routeTarget.session_id)
             ) {
               pendingParentNotifications.push({
                 childSid: sid,
@@ -3409,9 +3543,26 @@ export class RuntimeInputStore {
         }
       }
 
-      // Deliver cancelled result to parents outside the cancelled subtree so parents never hang waiting.
+      // Deliver cancelled result to parents outside the cancelled set so parents never hang waiting.
+      // Any intermediate parent deeper than target was already locked deep-first in lockedRows.
+      // Pre-lock any outer parents in deterministic session_id order and keep lockedRows updated
+      // after each delivery so multiple notifications to the same parent preserve monotonic inbox_version
+      // and accurate pending_count / pending_bytes enforcement.
+      const outerParentSids = [
+        ...new Set(
+          pendingParentNotifications
+            .map((n) => n.routeTarget.session_id)
+            .filter((sid) => !lockedRows.has(sid)),
+        ),
+      ].sort();
+      for (const outerSid of outerParentSids) {
+        const fetched = await lockSessionRow(tx, this.s, outerSid);
+        if (fetched) {
+          lockedRows.set(outerSid, fetched);
+        }
+      }
       for (const notif of pendingParentNotifications) {
-        const parentRow = await lockSessionRow(tx, this.s, notif.routeTarget.session_id);
+        const parentRow = lockedRows.get(notif.routeTarget.session_id);
         const parentLc = parentRow ? String(parentRow.lifecycle) : "";
         if (
           !parentRow ||
@@ -3451,7 +3602,8 @@ export class RuntimeInputStore {
           cancel_by: notif.effCancelBy,
           auto_closed: false,
         };
-        const content = canonicalJson(payload);
+        const cleanCancelPayload = stripNulDeep(payload);
+        const content = canonicalJson(cleanCancelPayload);
         const meta = canonicalJson({ accepted_protocol: PROTOCOL_VERSION });
         const contentBytes = Buffer.byteLength(content, "utf8") + Buffer.byteLength(meta, "utf8");
         if (
@@ -3460,7 +3612,7 @@ export class RuntimeInputStore {
         ) {
           continue;
         }
-        const reqHash = requestHash(notif.routeTarget, payload, "normal");
+        const reqHash = requestHash(notif.routeTarget, cleanCancelPayload, "normal");
         const newParentVer = asInt(parentRow.inbox_version) + 1;
         const flipQueued =
           parentLc === "open" && String(parentRow.execution_state) === "idle" && wakeInt === 1;
@@ -3490,10 +3642,18 @@ export class RuntimeInputStore {
             notif.routeResultKind,
           ],
         );
+        lockedRows.set(notif.routeTarget.session_id, {
+          ...parentRow,
+          inbox_version: newParentVer,
+          pending_count: asInt(parentRow.pending_count) + 1,
+          pending_bytes: asInt(parentRow.pending_bytes) + contentBytes,
+          wake_pending_count: asInt(parentRow.wake_pending_count) + wakeInt,
+          execution_state: flipQueued ? "queued" : String(parentRow.execution_state),
+        });
       }
 
       // Cancel armed/firing timers on all cancelled sessions (keep_after_delivery=false)
-      await this.store.cancelSessionTimersTx(tx, lockOrder, { keepAfterDelivery: false });
+      await this.store.cancelSessionTimersTx(tx, cancelOrder, { keepAfterDelivery: false });
 
       return {
         input_ref: null,
@@ -3506,7 +3666,16 @@ export class RuntimeInputStore {
         reason,
         cancelled_running_session_ids: cancelledRunningSessionIds,
       };
-    });
+        });
+      } catch (err) {
+        if (isDeadlockError(err) && attempt < 5) {
+          await new Promise((r) => setTimeout(r, 15 * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new StoreError("cancel failed after deadlock retries");
   }
 
   async close(target: TargetRef, options: { actor: TrustedActor }): Promise<void> {
@@ -3564,6 +3733,248 @@ export class RuntimeInputStore {
       }
       await this.store.cancelSessionTimersTx(tx, [target.session_id], { keepAfterDelivery: false });
     });
+  }
+
+  /**
+   * Unified session lifecycle state machine (`'open'` | `'suspended'` | `'closed'`).
+   * Uses strict deep-first lock order (`depth DESC, session_id ASC`) with deadlock retries.
+   */
+  async setLifecycle(
+    target: TargetRef,
+    lifecycle: "open" | "suspended" | "closed",
+    options: SetLifecycleOptions,
+  ): Promise<SetLifecycleResult> {
+    this.checkStore(target);
+    if (lifecycle !== "open" && lifecycle !== "suspended" && lifecycle !== "closed") {
+      throw new RuntimeRequestError("invalid_options", "lifecycle");
+    }
+    const inflight = options.inflight ?? "abort";
+    if (inflight !== "abort" && inflight !== "drain") {
+      throw new RuntimeRequestError("invalid_options", "inflight");
+    }
+    const subtree = options.subtree ?? "none";
+    if (subtree !== "none" && subtree !== "linked" && subtree !== "all") {
+      throw new RuntimeRequestError("invalid_options", "subtree");
+    }
+    const sid = target.session_id;
+    const now = nowSql(this.db.dialect);
+    const effReason = options.reason ?? (lifecycle === "closed" ? "removed" : lifecycle);
+    const cancelBy = options.actor.session_id !== null ? "agent" : "user";
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        return await this.db.transaction(async (tx) => {
+          if (lifecycle === "open") {
+            const state = await lockSessionRow(tx, this.s, sid);
+            if (!state) throw new RuntimeRequestError("not_found");
+            await this.authorizeRow(tx, state, options.actor);
+            const curLc = String(state.lifecycle);
+            if (curLc === "closed" || curLc === "closing") {
+              throw new RuntimeRequestError("session_closed");
+            }
+            const curExec = String(state.execution_state) as ExecutionState;
+            if (curLc !== "suspended") {
+              return {
+                target,
+                lifecycle: "open",
+                execution_state: curExec,
+                need_wake: false,
+                stopped_running_session_ids: [],
+                updated_descendant_ids: [],
+                voided_pending_inputs: 0,
+              };
+            }
+            const shouldQueue = curExec === "idle" && asInt(state.wake_pending_count) > 0;
+            const nextExec: ExecutionState = shouldQueue ? "queued" : curExec;
+            await tx.execute(
+              `UPDATE ${this.s} SET lifecycle='open',` +
+                "execution_state=CASE WHEN execution_state='idle' AND wake_pending_count>0 THEN 'queued' ELSE execution_state END," +
+                "cancel_by=CASE WHEN execution_state<>'running' THEN NULL ELSE cancel_by END," +
+                "cancel_reason=CASE WHEN execution_state<>'running' THEN NULL ELSE cancel_reason END," +
+                `updated_at=${now} WHERE session_id=? AND lifecycle='suspended'`,
+              [sid],
+            );
+            return {
+              target,
+              lifecycle: "open",
+              execution_state: nextExec,
+              need_wake: shouldQueue,
+              stopped_running_session_ids: [],
+              updated_descendant_ids: [],
+              voided_pending_inputs: 0,
+            };
+          }
+
+          // lifecycle === "suspended" | "closed"
+          const probe = await this.store.getSession(sid, tx);
+          if (!probe) throw new RuntimeRequestError("not_found");
+          await this.authorizeRow(tx, probe, options.actor);
+
+          const targetDepth = asInt(probe.depth);
+          const rootSid = String(probe.root_session_id);
+          const lockList: { sid: string; depth: number; expectedParent: string | null }[] = [
+            { sid, depth: targetDepth, expectedParent: null },
+          ];
+          const discoveredSet = new Set<string>([sid]);
+
+          if (subtree !== "none") {
+            const treeRows = await tx.fetchall(
+              `SELECT session_id,parent_session_id,depth,cancel_propagation,lifecycle,result_route_json ` +
+                `FROM ${this.s} WHERE root_session_id=? AND depth>? ORDER BY depth ASC, session_id ASC`,
+              [rootSid, targetDepth],
+            );
+            const byParent = new Map<string, Row[]>();
+            for (const r of treeRows) {
+              const pid = r.parent_session_id == null ? "" : String(r.parent_session_id);
+              const list = byParent.get(pid) ?? [];
+              list.push(r);
+              byParent.set(pid, list);
+            }
+            const bfs = [sid];
+            while (bfs.length > 0) {
+              const cur = bfs.shift()!;
+              for (const c of byParent.get(cur) ?? []) {
+                if (subtree === "linked" && String(c.cancel_propagation) !== "linked") continue;
+                const cSid = String(c.session_id);
+                const cLc = String(c.lifecycle);
+                if (cLc === "open" || cLc === "suspended") {
+                  lockList.push({ sid: cSid, depth: asInt(c.depth), expectedParent: cur });
+                  discoveredSet.add(cSid);
+                  bfs.push(cSid);
+                } else if (lifecycle === "closed" && cLc === "closed") {
+                  const cRoute = tryParseOptionalJson<Record<string, unknown>>(c.result_route_json);
+                  if (hasRewakeOrTrackingKeys(cRoute)) {
+                    lockList.push({ sid: cSid, depth: asInt(c.depth), expectedParent: cur });
+                  }
+                  discoveredSet.add(cSid);
+                  bfs.push(cSid);
+                }
+              }
+            }
+          }
+
+          // Strict deep-first lock order: depth DESC, session_id ASC
+          lockList.sort((a, b) =>
+            b.depth !== a.depth ? b.depth - a.depth : a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0,
+          );
+          const lockedMap = new Map<string, Row>();
+          for (const item of lockList) {
+            const row = await lockSessionRow(tx, this.s, item.sid);
+            if (row) lockedMap.set(item.sid, row);
+          }
+
+          const targetLocked = lockedMap.get(sid);
+          if (!targetLocked) throw new RuntimeRequestError("not_found");
+          await this.authorizeRow(tx, targetLocked, options.actor);
+          const targetLc = String(targetLocked.lifecycle);
+          if (lifecycle === "suspended" && (targetLc === "closed" || targetLc === "closing")) {
+            throw new RuntimeRequestError("session_closed");
+          }
+
+          const stoppedRunning: string[] = [];
+          const updatedDescendants: string[] = [];
+          const closedForTimers: string[] = [];
+          let voidedPending = 0;
+
+          for (const item of lockList) {
+            const row = lockedMap.get(item.sid);
+            if (!row) continue;
+            const isTarget = item.sid === sid;
+            if (!isTarget) {
+              const curParent = row.parent_session_id == null ? null : String(row.parent_session_id);
+              if (curParent !== item.expectedParent) continue;
+            }
+            const rowLc = String(row.lifecycle);
+            const rowExec = String(row.execution_state);
+
+            if (lifecycle === "suspended") {
+              if (rowLc === "closed" || rowLc === "closing") continue;
+              const abortRunning = rowExec === "running" && inflight === "abort";
+              if (abortRunning) {
+                stoppedRunning.push(item.sid);
+                await tx.execute(
+                  `UPDATE ${this.s} SET lifecycle='suspended',cancel_seq=cancel_seq+1,` +
+                    `cancel_by=?,cancel_reason=?,updated_at=${now} WHERE session_id=?`,
+                  [cancelBy, effReason, item.sid],
+                );
+              } else {
+                await tx.execute(
+                  `UPDATE ${this.s} SET lifecycle='suspended',` +
+                    "execution_state=CASE WHEN execution_state='queued' THEN 'idle' ELSE execution_state END," +
+                    `updated_at=${now} WHERE session_id=?`,
+                  [item.sid],
+                );
+              }
+              if (!isTarget) updatedDescendants.push(item.sid);
+            } else {
+              // lifecycle === "closed"
+              const stripped = stripRewakeRouteJson(row.result_route_json, true);
+              if (rowLc === "closed") {
+                if (stripped.changed) {
+                  await tx.execute(
+                    `UPDATE ${this.s} SET result_route_json=?,updated_at=${now} WHERE session_id=?`,
+                    [stripped.nextJson, item.sid],
+                  );
+                  if (!isTarget) updatedDescendants.push(item.sid);
+                }
+                continue;
+              }
+              const abortRunning = rowExec === "running" && inflight === "abort";
+              if (abortRunning) stoppedRunning.push(item.sid);
+              const routeSet = stripped.changed ? "result_route_json=?," : "";
+              const routeParams = stripped.changed ? [stripped.nextJson] : [];
+              if (abortRunning) {
+                await tx.execute(
+                  `UPDATE ${this.s} SET lifecycle='closed',pending_count=0,wake_pending_count=0,pending_bytes=0,` +
+                    `${routeSet}cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,updated_at=${now} WHERE session_id=?`,
+                  [...routeParams, cancelBy, effReason, item.sid],
+                );
+              } else {
+                await tx.execute(
+                  `UPDATE ${this.s} SET lifecycle='closed',pending_count=0,wake_pending_count=0,pending_bytes=0,` +
+                    "execution_state=CASE WHEN execution_state='queued' THEN 'idle' ELSE execution_state END," +
+                    `${routeSet}updated_at=${now} WHERE session_id=?`,
+                  [...routeParams, item.sid],
+                );
+              }
+              if (asInt(row.pending_count) > 0) {
+                const vc = await tx.execute(
+                  `UPDATE ${this.q} SET status='void',terminal_status='cancelled',cancel_by='removed',` +
+                    `error_code='session_closed',completed_at=${now} WHERE session_id=? AND status='pending'`,
+                  [item.sid],
+                );
+                voidedPending += vc;
+              }
+              closedForTimers.push(item.sid);
+              if (!isTarget) updatedDescendants.push(item.sid);
+            }
+          }
+
+          if (closedForTimers.length > 0) {
+            await this.store.cancelSessionTimersTx(tx, closedForTimers, { keepAfterDelivery: false });
+          }
+
+          const finalTargetExec: ExecutionState =
+            String(targetLocked.execution_state) === "running" ? "running" : "idle";
+          return {
+            target,
+            lifecycle,
+            execution_state: finalTargetExec,
+            need_wake: false,
+            stopped_running_session_ids: stoppedRunning,
+            updated_descendant_ids: updatedDescendants,
+            voided_pending_inputs: voidedPending,
+          };
+        });
+      } catch (err) {
+        if (isDeadlockError(err) && attempt < 5) {
+          await new Promise((r) => setTimeout(r, 15 * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new StoreError("setLifecycle failed after deadlock retries");
   }
 
   async getResult(ref: InputRef, options: { actor: TrustedActor }): Promise<Result | null> {
@@ -3856,8 +4267,8 @@ export class RuntimeInputStore {
           [
             sid,
             toSend,
-            canonicalJson(contentObj),
-            computedSummary,
+            canonicalJson(stripNulDeep(contentObj)),
+            stripNulString(computedSummary),
             seqLo,
             seqHi,
             fromSend,
@@ -3878,7 +4289,7 @@ export class RuntimeInputStore {
                 storeId: this.store.storeId,
                 policy: defaultRep.foldStatisticsPolicy().tag,
               });
-        const newCompactSeq = seqHi ?? Math.max(0, snapNextSeq - 1);
+        const newCompactSeq = asInt(state.last_compact_seq, 0) + 1;
         await tx.execute(
           `UPDATE ${this.s} SET last_compact_seq=?,fold_stats_json=?,updated_at=${now} WHERE session_id=?`,
           [newCompactSeq, canonicalJson(nextFold), sid],
@@ -3928,8 +4339,8 @@ export class RuntimeInputStore {
           [
             sid,
             targetSi,
-            canonicalJson({ replace_turn: true, messages: transformed }),
-            rendered,
+            canonicalJson(stripNulDeep({ replace_turn: true, messages: transformed })),
+            stripNulString(rendered),
             targetSi,
             estimateTextTokens(rendered),
           ],
@@ -4022,12 +4433,14 @@ export class RuntimeInputStore {
             [
               sid,
               si,
-              canonicalJson({
-                role: "assistant",
-                text: repText,
-                healed_tool_call_ids: dangling.map((d) => d.id),
-              }),
-              repText,
+              canonicalJson(
+                stripNulDeep({
+                  role: "assistant",
+                  text: repText,
+                  healed_tool_call_ids: dangling.map((d) => d.id),
+                }),
+              ),
+              stripNulString(repText),
               sendMsgs[0]?.seq ?? null,
               nextSeq - 1,
               si,
@@ -4072,8 +4485,8 @@ export class RuntimeInputStore {
             [
               sid,
               si,
-              canonicalJson({ role: "assistant", text: foldedText, folded_tools: true }),
-              foldedText,
+              canonicalJson(stripNulDeep({ role: "assistant", text: foldedText, folded_tools: true })),
+              stripNulString(foldedText),
               sendMsgs[0]?.seq ?? null,
               sendMsgs[sendMsgs.length - 1]?.seq ?? null,
               si,

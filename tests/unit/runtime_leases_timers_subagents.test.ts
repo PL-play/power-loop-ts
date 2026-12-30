@@ -534,7 +534,7 @@ describe("Runtime leases, timers, waiting_continuation memory, subagents, manage
         throw new Error("unknown def");
       },
     });
-    const spawnTool = createSpawnAgentTool({ runtime: rt });
+    const spawnTool = createSpawnAgentTool({ runtime: rt, allowConfigOverride: true });
     const msgTool = createMessageAgentTool({ runtime: rt });
     baseReg.register(spawnTool.definition, spawnTool.handler);
     baseReg.register(msgTool.definition, msgTool.handler);

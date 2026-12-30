@@ -277,9 +277,14 @@ export class TimerRunner {
         await Promise.race([deliverPromise, timeoutPromise]);
         count += 1;
       } catch (err) {
-        const isTimeout = err instanceof Error && err.message === "__TIMER_ACCEPTANCE_TIMEOUT__";
-        if (isTimeout && !attempt.sendStarted) {
-          const msg = `timer ${timer.session_id}/${timer.timer_id} pre-send timeout`;
+        if (!attempt.sendStarted) {
+          const isTimeout = err instanceof Error && err.message === "__TIMER_ACCEPTANCE_TIMEOUT__";
+          const errMsg = isTimeout
+            ? "pre-send timeout"
+            : err instanceof Error
+              ? `${err.name}: ${err.message}`
+              : String(err);
+          const msg = `timer ${timer.session_id}/${timer.timer_id} pre-send error: ${errMsg}`;
           this.currentStatus = { ...this.currentStatus, lastError: msg.slice(0, 500) };
           await releaseOnce();
         } else {
@@ -330,6 +335,17 @@ export class TimerRunner {
       descCfg = {};
     }
 
+    if (String(session.lifecycle) === "suspended") {
+      if (attempt.timedOut) return;
+      await this.store.transitionTimer(timer.session_id, timer.timer_id, {
+        fromStatus: "firing",
+        toStatus: "armed",
+        dueAt: Date.now() + 1000,
+      });
+      this.emit(timer, "postponed");
+      return;
+    }
+
     if (
       String(session.session_kind) !== "agent" ||
       String(session.lifecycle) !== "open" ||
@@ -346,18 +362,31 @@ export class TimerRunner {
 
     // First-principles guard for `after_delivery: true`: never fire while the armed turn
     // is still running or suspended in `waiting_continuation` before delivering its result!
-    if (timer.after_delivery && timer.armed_send_index != null) {
-      const armedSi = Math.trunc(timer.armed_send_index);
-      const curSi = Number(session.send_index ?? 0);
-      let stillPendingDelivery = String(session.execution_state) === "running" && curSi <= armedSi;
-      if (!stillPendingDelivery) {
-        const wrow = await this.store.db.fetchone(
-          `SELECT id FROM ${this.store.t.follow_up_queue} ` +
-            "WHERE session_id=? AND status='waiting_continuation' AND terminal_status IS NULL " +
-            "AND delivered_send_index<=? LIMIT 1",
-          [timer.session_id, armedSi],
-        );
-        if (wrow) stillPendingDelivery = true;
+    if (timer.after_delivery) {
+      let stillPendingDelivery = false;
+      if (timer.armed_send_index != null) {
+        const armedSi = Math.trunc(timer.armed_send_index);
+        const curSi = Number(session.send_index ?? 0);
+        stillPendingDelivery = String(session.execution_state) === "running" && curSi <= armedSi;
+        if (!stillPendingDelivery) {
+          const wrow = await this.store.db.fetchone(
+            `SELECT id FROM ${this.store.t.follow_up_queue} ` +
+              "WHERE session_id=? AND status='waiting_continuation' AND terminal_status IS NULL " +
+              "AND delivered_send_index<=? LIMIT 1",
+            [timer.session_id, armedSi],
+          );
+          if (wrow) stillPendingDelivery = true;
+        }
+      } else {
+        stillPendingDelivery = String(session.execution_state) === "running";
+        if (!stillPendingDelivery) {
+          const wrow = await this.store.db.fetchone(
+            `SELECT id FROM ${this.store.t.follow_up_queue} ` +
+              "WHERE session_id=? AND status='waiting_continuation' AND terminal_status IS NULL LIMIT 1",
+            [timer.session_id],
+          );
+          if (wrow) stillPendingDelivery = true;
+        }
       }
       if (stillPendingDelivery) {
         if (attempt.timedOut) return;

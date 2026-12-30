@@ -417,7 +417,7 @@ describe("Design 291: non-blocking message_agent & unified auto_close rewake quo
 
     factory.register("d291.e2e@215", async (desc) => {
       const reg = new ToolRegistry();
-      const sp = createSpawnAgentTool({ runtime: rt });
+      const sp = createSpawnAgentTool({ runtime: rt, allowConfigOverride: true });
       const ma = createMessageAgentTool({ runtime: rt });
       reg.register(sp.definition, sp.handler);
       reg.register(ma.definition, ma.handler);

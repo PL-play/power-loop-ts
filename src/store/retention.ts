@@ -424,7 +424,8 @@ export async function purgeExpired(
     projections: Math.trunc(nowMs - days.projections * DAY_MS),
   };
   const eligibilityCutoff = Math.max(...Object.values(cutoff));
-  const lifecycles = wanted.has("inbox") ? LIFECYCLE_ORDER : (["closed", "closing"] as const);
+  const lifecycles =
+    wanted.has("inbox") || wanted.has("messages") ? LIFECYCLE_ORDER : (["closed", "closing"] as const);
   const candidateLimit = options.candidateLimit ?? null;
   const scanLimit = candidateLimit === null ? remaining : candidateLimit;
   const afterSessionId = options.afterSessionId ?? null;
@@ -502,24 +503,35 @@ export async function purgeExpired(
 
       const lc = String(state.lifecycle);
       // Long-lived open/suspended sessions: safely purge already-compacted cold raw messages
-      // strictly below last_compact_seq and older than cutoff.messages.
-      const lastCompactSeq = asInt(state.last_compact_seq, 0);
-      if (
-        remaining > 0 &&
-        (lc === "open" || lc === "suspended") &&
-        wanted.has("messages") &&
-        lastCompactSeq > 0
-      ) {
-        const count = await deleteBatch(
-          tx,
-          store.t.messages,
-          ["id"],
-          "session_id=? AND seq<=? AND created_at<?",
-          [sid, lastCompactSeq, cutoff.messages],
-          remaining,
+      // strictly up to the authoritative compact projection's `source_seq_hi` (never conflating
+      // the monotonic compaction counter `last_compact_seq` with message `seq`), while preserving
+      // any assistant message still referenced by an un-materialized `follow_up_queue` row so
+      // `getResult()` derivation remains intact.
+      if (remaining > 0 && (lc === "open" || lc === "suspended") && wanted.has("messages")) {
+        const hiRow = await tx.fetchone(
+          `SELECT MAX(source_seq_hi) AS max_hi FROM ${store.t.project_messages} ` +
+            "WHERE session_id=? AND kind='compact' AND source_seq_hi IS NOT NULL",
+          [sid],
         );
-        if (count > 0) counts.messages = (counts.messages ?? 0) + count;
-        remaining -= count;
+        const safeCompactSeqHi = hiRow?.max_hi != null ? asInt(hiRow.max_hi, 0) : 0;
+        if (safeCompactSeqHi > 0) {
+          const count = await deleteBatch(
+            tx,
+            store.t.messages,
+            ["id"],
+            "session_id=? AND seq<=? AND created_at<? " +
+              `AND NOT EXISTS (SELECT 1 FROM ${store.t.follow_up_queue} q ` +
+              `WHERE q.session_id=${store.t.messages}.session_id ` +
+              `AND (q.result_seq=${store.t.messages}.seq ` +
+              `OR (q.status='delivered' AND q.terminal_status IS NULL AND q.result_seq IS NULL ` +
+              `AND ${store.t.messages}.role='assistant' ` +
+              `AND ${store.t.messages}.send_index=q.delivered_send_index)))`,
+            [sid, safeCompactSeqHi, cutoff.messages],
+            remaining,
+          );
+          if (count > 0) counts.messages = (counts.messages ?? 0) + count;
+          remaining -= count;
+        }
       }
 
       if (remaining > 0 && lc !== "open" && lc !== "suspended") {

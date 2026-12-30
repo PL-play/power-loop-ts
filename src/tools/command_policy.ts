@@ -130,7 +130,7 @@ const SERVER_PROGS = new Set([
 ]);
 const STDOUT_FILE_REDIRS = new Set([">", ">>", ">|", "1>", "1>>", "1>|", "&>", "&>>"]);
 const PIPE_TO_SHELL_RE =
-  /<\(\s*(?:\/\S+\/)?(?:curl|wget)\b|(?:^|[\s;&|({!])(?:\/\S+\/)?(?:sh|bash|zsh|dash|ksh|python\d*(?:\.\d+)?|node|perl|ruby|php)\s+-[a-zA-Z]*c[a-zA-Z]*\s+["']?(?:\$\(|`)\s*(?:\/\S+\/)?(?:curl|wget)\b|(?:^|[\s;&|({!])eval\s+["']?(?:\$\(|`)\s*(?:\/\S+\/)?(?:curl|wget)\b/i;
+  /<\(\s*(?:\/\S+\/)?(?:curl|wget)\b|(?:^|[\s;&|({!])(?:\/\S+\/)?(?:sh|bash|zsh|dash|ksh|python\d*(?:\.\d+)?|node|perl|ruby|php)[ \t]+-[a-zA-Z]*c[a-zA-Z]*[ \t]+["']?(?:\$\(|`)\s*(?:\/\S+\/)?(?:curl|wget)\b|(?:^|[\s;&|({!])(?:\/\S+\/)?(?:sh|bash|zsh|dash|ksh|python\d*(?:\.\d+)?|node|perl|ruby|php)(?:[ \t]+[^\s;&|()<>]+)*[ \t]*<<<[ \t]*["']?(?:\$\(|`)\s*(?:\/\S+\/)?(?:curl|wget)\b|(?:^|[\s;&|({!])eval[ \t]+["']?(?:\$\(|`)\s*(?:\/\S+\/)?(?:curl|wget)\b/i;
 
 function isInterpreter(prog: string): boolean {
   const name = prog.toLowerCase();
@@ -690,15 +690,22 @@ export function commandCategories(command: string, rules?: CommandRules | null, 
       ((sub && PY_PM_INSTALL.has(sub)) || (prog === "uv" && sub === "pip" && sub2 && PY_PM_INSTALL.has(sub2)))
     ) {
       cats.add("package_install");
+      if (sub === "download" || (prog === "uv" && sub === "pip" && sub2 === "download")) {
+        cats.add("download");
+      }
     } else if (/^python\d*(?:\.\d+)?$/.test(prog) && args.includes("-m")) {
       const mIdx = args.indexOf("-m");
       const mod = args[mIdx + 1]?.toLowerCase();
-      if (
-        mod === "ensurepip" ||
-        (mod === "pip" &&
-          positionalsSkippingFlags(args.slice(mIdx + 2), PY_PM_VALUE_FLAGS).some((a) => PY_PM_INSTALL.has(a)))
-      ) {
+      if (mod === "ensurepip") {
         cats.add("package_install");
+      } else if (mod === "pip") {
+        const modPos = positionalsSkippingFlags(args.slice(mIdx + 2), PY_PM_VALUE_FLAGS);
+        if (modPos.some((a) => PY_PM_INSTALL.has(a))) {
+          cats.add("package_install");
+        }
+        if (modPos.includes("download")) {
+          cats.add("download");
+        }
       }
     } else if (SYS_PM.has(prog) && sub && SYS_PM_INSTALL.has(sub)) {
       cats.add("package_install");

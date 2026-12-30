@@ -116,6 +116,19 @@ function normalizeMessagesUrl(baseUrl: string): string {
   return `${clean}/v1/messages`;
 }
 
+const ANTHROPIC_NATIVE_IMAGE_MIMES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/gif",
+  "image/webp",
+]);
+
+function normalizeAnthropicImageMime(raw: string): string | null {
+  const clean = raw.trim().toLowerCase().split(";")[0]?.trim() ?? "";
+  const norm = clean === "image/jpg" ? "image/jpeg" : clean;
+  return ANTHROPIC_NATIVE_IMAGE_MIMES.has(norm) ? norm : null;
+}
+
 function toAnthropicContentBlocks(content: unknown): Record<string, unknown>[] {
   if (typeof content === "string") {
     return content ? [{ type: "text", text: content }] : [];
@@ -132,15 +145,60 @@ function toAnthropicContentBlocks(content: unknown): Record<string, unknown>[] {
       const urlStr = typeof imgUrl === "string" ? imgUrl : "";
       const match = /^data:([^;]+);base64,(.+)$/s.exec(urlStr);
       if (match) {
-        blocks.push({
-          type: "image",
-          source: { type: "base64", media_type: match[1], data: match[2] },
-        });
-      } else if (urlStr) {
+        const mime = normalizeAnthropicImageMime(match[1] ?? "");
+        if (mime) {
+          blocks.push({
+            type: "image",
+            source: { type: "base64", media_type: mime, data: match[2] },
+          });
+        } else {
+          blocks.push({
+            type: "text",
+            text: `[image omitted: unsupported media_type '${String(match[1] ?? "")}' for Anthropic API]`,
+          });
+        }
+      } else if (/^https:\/\//i.test(urlStr)) {
         blocks.push({ type: "image", source: { type: "url", url: urlStr } });
+      } else if (urlStr) {
+        blocks.push({
+          type: "text",
+          text: "[image omitted: only base64 data URLs or https:// image URLs are allowed]",
+        });
       }
     } else if (p.type === "image") {
-      blocks.push(p);
+      const src =
+        p.source && typeof p.source === "object" && !Array.isArray(p.source)
+          ? (p.source as Record<string, unknown>)
+          : null;
+      if (src?.type === "base64") {
+        const mime = normalizeAnthropicImageMime(String(src.media_type ?? ""));
+        if (mime && typeof src.data === "string" && src.data.length > 0) {
+          blocks.push({
+            ...p,
+            source: { ...src, media_type: mime },
+          });
+        } else {
+          blocks.push({
+            type: "text",
+            text: `[image omitted: unsupported base64 image media_type '${String(src.media_type ?? "")}']`,
+          });
+        }
+      } else if (src?.type === "url") {
+        const urlStr = typeof src.url === "string" ? src.url : "";
+        if (/^https:\/\//i.test(urlStr)) {
+          blocks.push(p);
+        } else {
+          blocks.push({
+            type: "text",
+            text: "[image omitted: only https:// image URLs are allowed]",
+          });
+        }
+      } else {
+        blocks.push({
+          type: "text",
+          text: "[image omitted: invalid Anthropic image block source]",
+        });
+      }
     }
   }
   return blocks;

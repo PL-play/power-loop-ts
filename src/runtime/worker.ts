@@ -23,6 +23,7 @@ import {
   subtreeEventMessageId,
 } from "./event_subscriptions.js";
 import type { ExecutionEnvironment } from "./factory.js";
+import { outputResponseFormat } from "./spec.js";
 import type { Runtime } from "./runtime.js";
 
 interface ActiveTurn {
@@ -50,6 +51,7 @@ export class RuntimeWorker {
   private readonly pendingClaims = new Set<string>();
   private readonly pendingLlmClaims = new Set<string>();
   private readonly suspendedSlots = new Set<string>();
+  private capacitySaturated = false;
   private readonly coalesceTimers = new Map<string, { timer: NodeJS.Timeout; dueMs: number }>();
   private readonly settledListeners = new Set<(sessionId: string, sendIndex: number) => void>();
   private unsubWake: (() => void) | null = null;
@@ -127,6 +129,7 @@ export class RuntimeWorker {
       if (!this.isStarted) break;
       const rowIsDriver = String(row.session_kind) === "workflow_driver";
       if (!rowIsDriver && this.occupiedLlmSlots >= this.runtime.capacity) {
+        this.capacitySaturated = true;
         continue;
       }
       const sid = String(row.session_id);
@@ -134,6 +137,9 @@ export class RuntimeWorker {
         continue;
       }
       await this.tryClaimSession(sid, rowIsDriver);
+    }
+    if (queued.length >= this.runtime.claimLimit && this.occupiedLlmSlots >= this.runtime.capacity) {
+      this.capacitySaturated = true;
     }
   }
 
@@ -182,15 +188,19 @@ export class RuntimeWorker {
     ) {
       return false;
     }
-    if (this.occupiedLlmSlots >= this.runtime.capacity) return false;
+    if (this.occupiedLlmSlots >= this.runtime.capacity) {
+      this.capacitySaturated = true;
+      return false;
+    }
     this.fusedReservations.add(sessionId);
     return true;
   }
 
   releaseFuseReservation(sessionId: string, dispatched: boolean): void {
     this.fusedReservations.delete(sessionId);
-    if (!dispatched && this.isStarted) {
-      // No-op; caller falls back to wake path if needed.
+    if (!dispatched && this.isStarted && (this.suspendedSlots.size > 0 || this.capacitySaturated)) {
+      this.capacitySaturated = false;
+      this.trackBgTask(this.wakeQueuedSessions());
     }
   }
 
@@ -200,6 +210,9 @@ export class RuntimeWorker {
     const reserved = this.fusedReservations.has(sid) || this.pendingLlmClaims.has(sid);
     const usedExcludingSelf = this.occupiedLlmSlots - (reserved ? 1 : 0);
     const overCapacity = !isDriver && usedExcludingSelf >= this.runtime.capacity;
+    if (overCapacity) {
+      this.capacitySaturated = true;
+    }
     if (
       !this.isStarted ||
       this.active.has(sid) ||
@@ -316,7 +329,7 @@ export class RuntimeWorker {
         continue;
       }
       const cseq = asInt(row.cancel_seq);
-      if (String(row.lifecycle) !== "open" || cseq > turn.cancelSeqSeen) {
+      if (String(row.lifecycle) === "closing" || cseq > turn.cancelSeqSeen) {
         turn.cancelSeqSeen = cseq;
         if (!turn.controller.signal.aborted) {
           turn.controller.abort(String(row.cancel_reason ?? "cancelled"));
@@ -372,6 +385,7 @@ export class RuntimeWorker {
       if (!this.isStarted) break;
       const rowIsDriver = String(row.session_kind) === "workflow_driver";
       if (!rowIsDriver && this.occupiedLlmSlots >= this.runtime.capacity) {
+        this.capacitySaturated = true;
         continue;
       }
       const sid = String(row.session_id);
@@ -406,6 +420,7 @@ export class RuntimeWorker {
       if (!this.isStarted) break;
       const rowIsDriver = String(row.session_kind) === "workflow_driver";
       if (!rowIsDriver && this.occupiedLlmSlots >= this.runtime.capacity) {
+        this.capacitySaturated = true;
         continue;
       }
       const sid = String(row.session_id);
@@ -430,13 +445,26 @@ export class RuntimeWorker {
     }
     this.pendingClaims.add(sessionId);
     let reservedLlmSlot = false;
+    let launchedNonDriver = false;
     try {
       if (knownIsDriver === true) {
         // workflow_driver occupies 0 LLM slots
       } else if (this.occupiedLlmSlots >= this.runtime.capacity) {
-        if (knownIsDriver === false) return false;
+        this.capacitySaturated = true;
+        if (knownIsDriver === false) {
+          return false;
+        }
         const srow = await this.runtime.store.getSession(sessionId);
-        if (!srow || String(srow.session_kind) !== "workflow_driver") return false;
+        if (!srow) return false;
+        if (String(srow.session_kind) !== "workflow_driver") {
+          // Re-check capacity after async DB read in case a slot freed during getSession().
+          if (this.occupiedLlmSlots >= this.runtime.capacity) {
+            this.capacitySaturated = true;
+            return false;
+          }
+          this.pendingLlmClaims.add(sessionId);
+          reservedLlmSlot = true;
+        }
       } else {
         this.pendingLlmClaims.add(sessionId);
         reservedLlmSlot = true;
@@ -450,11 +478,19 @@ export class RuntimeWorker {
         canExecute: (desc) => desc.kind === "workflow_driver" || this.runtime.factory.canExecute(desc),
       });
       if (!batch) return false;
-      return this.dispatchClaimed(batch);
+      const dispatched = this.dispatchClaimed(batch);
+      if (dispatched && batch.descriptor.kind !== "workflow_driver") {
+        launchedNonDriver = true;
+      }
+      return dispatched;
     } finally {
       this.pendingClaims.delete(sessionId);
       if (reservedLlmSlot) {
         this.pendingLlmClaims.delete(sessionId);
+        if (!launchedNonDriver && this.isStarted && (this.suspendedSlots.size > 0 || this.capacitySaturated)) {
+          this.capacitySaturated = false;
+          this.trackBgTask(this.wakeQueuedSessions());
+        }
       }
     }
   }
@@ -489,7 +525,8 @@ export class RuntimeWorker {
           this.suspendedSlots.delete(sid);
         }
         this.tasks.delete(task);
-        if (!isDriver && this.isStarted && this.suspendedSlots.size > 0) {
+        if (!isDriver && this.isStarted && (this.suspendedSlots.size > 0 || this.capacitySaturated)) {
+          this.capacitySaturated = false;
           this.trackBgTask(this.wakeQueuedSessions());
         }
       });
@@ -827,6 +864,24 @@ export class RuntimeWorker {
           : rawSysPrefix;
       }
 
+      const rawOutputSchema =
+        dcfg.output_schema && typeof dcfg.output_schema === "object" && !Array.isArray(dcfg.output_schema)
+          ? (dcfg.output_schema as Record<string, unknown>)
+          : dcfg.child_spec &&
+              typeof dcfg.child_spec === "object" &&
+              !Array.isArray(dcfg.child_spec) &&
+              (dcfg.child_spec as Record<string, unknown>).output_schema &&
+              typeof (dcfg.child_spec as Record<string, unknown>).output_schema === "object" &&
+              !Array.isArray((dcfg.child_spec as Record<string, unknown>).output_schema)
+            ? ((dcfg.child_spec as Record<string, unknown>).output_schema as Record<string, unknown>)
+            : null;
+      const effectiveResponseFormat =
+        dcfg.response_format && typeof dcfg.response_format === "object" && !Array.isArray(dcfg.response_format)
+          ? (dcfg.response_format as Record<string, unknown>)
+          : rawOutputSchema !== null
+            ? outputResponseFormat(rawOutputSchema)
+            : undefined;
+
       const mergedConfig: AgentLoopConfig = {
         ...env.config,
         role: execRole,
@@ -842,11 +897,7 @@ export class RuntimeWorker {
           ? { temperature: dcfg.temperature }
           : {}),
         ...(typeof dcfg.reason === "boolean" ? { reason: dcfg.reason } : {}),
-        ...(dcfg.response_format &&
-        typeof dcfg.response_format === "object" &&
-        !Array.isArray(dcfg.response_format)
-          ? { responseFormat: dcfg.response_format as Record<string, unknown> }
-          : {}),
+        ...(effectiveResponseFormat !== undefined ? { responseFormat: effectiveResponseFormat } : {}),
       };
 
       // Enforce execution-role allowedRoles, descriptor-level tool grant clamping, and agent depth cap.

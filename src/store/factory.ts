@@ -35,7 +35,10 @@ export function assertTestDsn(dsn: string): void {
   }
 }
 
-export async function connectDatabase(dsn: string): Promise<Database> {
+export async function connectDatabase(
+  dsn: string,
+  options?: { readOnly?: boolean },
+): Promise<Database> {
   const { scheme, normalized } = splitDsnScheme(dsn);
   if (scheme === "postgresql" || scheme === "postgres") {
     return PostgresDatabase.connect(normalized);
@@ -44,7 +47,7 @@ export async function connectDatabase(dsn: string): Promise<Database> {
     return MySqlDatabase.connect(normalized);
   }
   if (scheme === null || scheme === "sqlite" || scheme === "sqlite3") {
-    return SqliteDatabase.connect(resolveSqlitePath(dsn));
+    return SqliteDatabase.connect(resolveSqlitePath(dsn), { readOnly: options?.readOnly });
   }
   throw new RuntimeRequestError("invalid_options", `unsupported store DSN scheme '${scheme}'`);
 }
@@ -53,12 +56,13 @@ export interface OpenStoreOptions {
   tablePrefix?: string;
   schema?: SchemaPolicy;
   maxSpawnDepth?: number;
+  readOnly?: boolean;
 }
 
 export async function openStore(dsn = ":memory:", options: OpenStoreOptions = {}): Promise<SessionStore> {
   const tablePrefix = options.tablePrefix ?? DEFAULT_TABLE_PREFIX;
   const policy: SchemaPolicy = options.schema ?? "auto_create";
-  const db = await connectDatabase(dsn);
+  const db = await connectDatabase(dsn, { readOnly: options.readOnly });
   try {
     const { storeId } = await ensureTaskSchema(db, tablePrefix, {
       create: policy === "auto_create" || policy === "tasks",

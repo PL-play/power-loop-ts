@@ -1183,6 +1183,55 @@ class TsConformanceSut {
         return { passed: true, details: { unclosed: fb1.unclosedMessageAgent, state: fb1.executionState } };
       }
 
+      if (scenario === "auto_close_deferred_on_nonwake_pending") {
+        const callRef = {
+          store_id: store.storeId,
+          session_id: target.session_id,
+          id: 1,
+          seq: 1,
+          role: "assistant",
+          tool_call_id: "tc_nw",
+          send_index: 1,
+          round_index: 0,
+        };
+        const parentActor = createTrustedActor("t1", "u1", target.session_id, {
+          call_ref: callRef,
+          tool_call_id: "tc_nw",
+        });
+        const acDesc = validateRuntimeDescriptor({
+          ...desc,
+          config: { ...desc.config, child_spec: { auto_close: true } },
+        });
+        const { target: childTarget } = await port.createChild(acDesc, {
+          parent: target,
+          actor: parentActor,
+          callRef,
+          toolCallId: "tc_nw",
+          body: "task",
+        });
+        const cb1 = await port.claim(childTarget, { nodeId: "n1", bootId: "b1", ttlS: 30 });
+        assert(cb1 !== null);
+        await port.accept(childTarget, "coalesced event", {
+          messageId: "m_nw_pending",
+          actor: parentActor,
+          wake: false,
+        });
+        const fb1 = await port.final(cb1, { status: "completed", finalText: "done", deliverToParent: true });
+        const sAfter = await store.db.fetchone(
+          `SELECT lifecycle,execution_state,pending_count,wake_pending_count FROM ${store.t.sessions} WHERE session_id=?`,
+          [childTarget.session_id],
+        );
+        const qAfter = await store.db.fetchone(
+          `SELECT status FROM ${store.t.follow_up_queue} WHERE session_id=? AND item_id=?`,
+          [childTarget.session_id, "m_nw_pending"],
+        );
+        assert(fb1.autoClosed === false);
+        assert(sAfter && sAfter.lifecycle === "open" && sAfter.execution_state === "idle");
+        assert(asInt(sAfter.pending_count) === 1 && asInt(sAfter.wake_pending_count) === 0);
+        assert(qAfter && qAfter.status === "pending");
+        return { passed: true, details: { lifecycle: sAfter.lifecycle, pending_count: asInt(sAfter.pending_count) } };
+      }
+
       throw new RuntimeRequestError("invalid_options", `unknown inbox scenario '${scenario}'`);
     } finally {
       await store.close();

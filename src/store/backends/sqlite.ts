@@ -56,18 +56,23 @@ export class SqliteDatabase implements Database {
   private activeToken: symbol | null = null;
   private savepointSeq = 0;
   private closed = false;
+  private readonly readOnly: boolean;
 
-  private constructor(path: string) {
-    if (path !== ":memory:" && !path.startsWith("file:")) {
+  private constructor(path: string, options?: { readOnly?: boolean }) {
+    const readOnly = Boolean(options?.readOnly) && path !== ":memory:";
+    this.readOnly = readOnly;
+    if (!readOnly && path !== ":memory:" && !path.startsWith("file:")) {
       const parent = dirname(path);
       if (parent && parent !== ".") {
         mkdirSync(parent, { recursive: true });
       }
     }
-    this.db = new DatabaseSync(path, { readBigInts: true });
+    this.db = new DatabaseSync(path, { readBigInts: true, ...(readOnly ? { readOnly: true } : {}) });
     this.db.exec("PRAGMA busy_timeout = 5000");
     this.db.exec("PRAGMA foreign_keys = ON");
-    if (path !== ":memory:") {
+    if (readOnly) {
+      this.db.exec("PRAGMA query_only = ON");
+    } else if (path !== ":memory:") {
       // auto_vacuum=INCREMENTAL must be enabled on brand-new databases before creating tables or WAL
       const pageCountRow = this.db.prepare("PRAGMA page_count").get() as { page_count?: number } | undefined;
       if (Number(pageCountRow?.page_count ?? 0) === 0) {
@@ -78,8 +83,8 @@ export class SqliteDatabase implements Database {
     }
   }
 
-  static connect(path: string): SqliteDatabase {
-    return new SqliteDatabase(path);
+  static connect(path: string, options?: { readOnly?: boolean }): SqliteDatabase {
+    return new SqliteDatabase(path, options);
   }
 
   private execSync(sql: string, params?: readonly SqlParam[]): number {
@@ -212,7 +217,7 @@ export class SqliteDatabase implements Database {
     const txState: ActiveSqliteTx = { token, spChain: Promise.resolve(), closed: false };
     let began = false;
     try {
-      this.db.exec("BEGIN IMMEDIATE");
+      this.db.exec(this.readOnly ? "BEGIN" : "BEGIN IMMEDIATE");
       began = true;
       this.activeToken = token;
       const res = await this.txOwner.run(txState, () => fn(this.makeTx(txState)));

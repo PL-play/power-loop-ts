@@ -25,14 +25,14 @@ export const DEFAULT_DENY_PATTERNS: readonly DenyPattern[] = [
   {
     name: "rm_rf_system",
     pattern:
-      "\\brm\\s+" +
-      "(?:(?:-[a-z]+|--[a-z0-9-]+)\\s+)*" +
-      "(?:-[a-z]*[rf][a-z]*|--(?:recursive|force|no-preserve-root))\\s+" +
-      "(?:(?:-[a-z]+|--[a-z0-9-]+|--)\\s+)*" +
-      "[\"']?(?:/(?:\\*|\\s|$|[\"'])" +
+      "\\brm[ \\t]+" +
+      "(?:(?:-[a-z]+|--[a-z0-9-]+)[ \\t]+)*" +
+      "(?:-[a-z]*[rf][a-z]*|--(?:recursive|force|no-preserve-root))[ \\t]+" +
+      "(?:(?:[^\\s;&|()'\"`]+|'[^']*'|\"[^\"]*\")[ \\t]+)*" +
+      "[\"']?(?:/+(?:\\*|\\s|$|[\"'])" +
       "|~(?:/|\\s|$|[\"'])" +
       "|\\$home(?:/|\\s|$|[\"'])|\\$\\{home\\}" +
-      "|/(?:bin|boot|dev|etc|home|lib|lib64|opt|proc|root|run|sbin|srv|sys|usr|var)(?:/|\\s|$|[\"']))",
+      "|/+(?:bin|boot|dev|etc|home|lib|lib64|opt|proc|root|run|sbin|srv|sys|usr|var)(?:/|\\s|$|[\"']))",
     reason: "refusing recursive deletion of a root/home/system path",
   },
   {
@@ -141,7 +141,7 @@ export function fromOverrides(overrides?: CommandRulesOverrides | null): Command
   };
 }
 
-function simpleShellWords(text: string): string[] {
+function simpleShellWords(text: string, preserveSeparators = false): string[] {
   const out: string[] = [];
   let cur = "";
   let inSingle = false;
@@ -180,6 +180,9 @@ function simpleShellWords(text: string): string[] {
         out.push(cur);
         cur = "";
       }
+      if (preserveSeparators && (ch === "\n" || /[;|&()<>]/.test(ch))) {
+        out.push(ch === "\n" ? ";" : ch);
+      }
       continue;
     }
     cur += ch;
@@ -188,9 +191,9 @@ function simpleShellWords(text: string): string[] {
   return out;
 }
 
-function tokenizeForDeny(command: string): string[] {
+function tokenizeForDeny(command: string, preserveSeparators = false): string[] {
   const tokens: string[] = [];
-  for (const tok of simpleShellWords(command)) {
+  for (const tok of simpleShellWords(command, preserveSeparators)) {
     if (!tok) continue;
     let cleaned = tok;
     if (cleaned.startsWith("$(")) cleaned = cleaned.slice(2);
@@ -264,9 +267,17 @@ export function dangerousCommandReason(
   // Elide POSIX line continuations before pattern/token checks (F-TS-P0-10).
   const unwrapped = command.replace(/\\\r?\n/g, "");
   const tokens = tokenizeForDeny(unwrapped);
-  const compactCandidates = [unwrapped.trim().toLowerCase().replace(/\s+/g, " ")];
-  if (tokens.length > 0) {
-    const dequoted = tokens.join(" ").trim().toLowerCase().replace(/\s+/g, " ");
+  // Preserve newline & operator statement boundaries while collapsing horizontal whitespace
+  // so multi-line scripts (e.g. `rm -rf ./tmp\ncd /home/user`) never falsely match across lines.
+  const normalizedLines = unwrapped
+    .replace(/\r\n?/g, "\n")
+    .trim()
+    .toLowerCase()
+    .replace(/[ \t]+/g, " ");
+  const compactCandidates = [normalizedLines];
+  const sepTokens = tokenizeForDeny(unwrapped, true);
+  if (sepTokens.length > 0) {
+    const dequoted = sepTokens.join(" ").trim().toLowerCase().replace(/[ \t]+/g, " ");
     if (dequoted !== compactCandidates[0]) compactCandidates.push(dequoted);
   }
   for (const dp of r.denyPatterns) {
