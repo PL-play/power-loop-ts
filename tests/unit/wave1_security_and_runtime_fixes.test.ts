@@ -434,7 +434,7 @@ describe("Wave 1 security & runtime fixes (P0-1, P0-2, P0-4, P1-6, P1-7, P1-8, P
       fs.mkdirSync(path.join(tmp, "blocked-skill"));
       fs.writeFileSync(path.join(tmp, "blocked-skill", "SKILL.md"), "---\ndescription: b\n---\nBLOCKED_TEXT");
 
-      const allowedRes = runWithToolRuntimeContext(
+      const allowedRes = await runWithToolRuntimeContext(
         {
           sessionId: "s1",
           store: null,
@@ -448,7 +448,7 @@ describe("Wave 1 security & runtime fixes (P0-1, P0-2, P0-4, P1-6, P1-7, P1-8, P
       );
       expect(String(allowedRes)).toContain("ALLOWED_TEXT");
 
-      const blockedRes = runWithToolRuntimeContext(
+      const blockedRes = await runWithToolRuntimeContext(
         {
           sessionId: "s1",
           store: null,

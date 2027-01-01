@@ -1,4 +1,3 @@
-import * as fs from "node:fs";
 import { type RuntimeDescriptor, validateRuntimeDescriptor } from "../canonical/descriptors.js";
 import { CapacityError, RuntimeRequestError, SessionLeaseLost, WaitTimeout } from "../canonical/errors.js";
 import {
@@ -26,7 +25,7 @@ import type { RuntimeClient } from "../runtime/client.js";
 import type { Runtime } from "../runtime/runtime.js";
 import { asInt, isDuplicateKeyError, lockSessionRow, nowSql } from "../store/db.js";
 import type { ClaimedBatch } from "../store/runtime_input_store.js";
-import { getRuntimeEnv, type RuntimeEnv, safePath } from "../tools/env.js";
+import { getRuntimeEnv, type RuntimeEnv } from "../tools/env.js";
 import { planContinuation } from "./continuation.js";
 import {
   getJournalEntry,
@@ -607,10 +606,13 @@ function applyLineSlice(lines: readonly string[], rawSlice: string): { sliced: s
   return { sliced: out, desc: `lines ${start ?? 0}:${stop ?? "end"}` };
 }
 
-function expandFileRefs(text: string, hostContext: Record<string, unknown> | undefined): string {
+async function expandFileRefs(
+  text: string,
+  hostContext: Record<string, unknown> | undefined,
+): Promise<string> {
   FILEREF_RE.lastIndex = 0;
-  if (!FILEREF_RE.test(text)) return text;
-  FILEREF_RE.lastIndex = 0;
+  const matches = [...text.matchAll(FILEREF_RE)];
+  if (matches.length === 0) return text;
   const hcWs =
     typeof hostContext?.workspace === "string" && hostContext.workspace.trim()
       ? hostContext.workspace.trim()
@@ -619,8 +621,16 @@ function expandFileRefs(text: string, hostContext: Record<string, unknown> | und
         : null;
   const baseEnv = getRuntimeEnv();
   const env: RuntimeEnv = hcWs ? baseEnv.withOverrides({ workspaceDir: hcWs }) : baseEnv;
+  const backend = env.effectiveFileBackend;
 
-  return text.replace(FILEREF_RE, (_full, rawPath: string, rawSlice?: string) => {
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const m of matches) {
+    const start = m.index ?? 0;
+    parts.push(text.slice(cursor, start));
+    cursor = start + m[0].length;
+    const rawPath = m[1] ?? "";
+    const rawSlice = m[2];
     const relPath = rawPath.trim();
     if (
       relPath.includes("\0") ||
@@ -636,20 +646,26 @@ function expandFileRefs(text: string, hostContext: Record<string, unknown> | und
       throw new Error(`Path escapes allowed directories: ${relPath}`);
     }
     if (!env.workspaceDir) {
-      return `(upstream artifact \`${relPath}\` does not exist yet)`;
+      parts.push(`(upstream artifact \`${relPath}\` does not exist yet)`);
+      continue;
     }
-    const resolved = safePath(relPath, "r", env);
-    if (!fs.existsSync(resolved)) {
-      return `(upstream artifact \`${relPath}\` does not exist yet)`;
+    const target = backend.resolveTarget(relPath, env, "read");
+    const st = await backend.stat(target);
+    if (!st) {
+      parts.push(`(upstream artifact \`${relPath}\` does not exist yet)`);
+      continue;
     }
-    const st = fs.statSync(resolved);
-    if (!st.isFile()) {
+    if (!st.isFile) {
       throw new Error(`workflow file reference '${relPath}' is not a regular file`);
     }
     if (st.size > MAX_FILEREF_BYTES) {
       throw new Error(`workflow file reference '${relPath}' exceeds ${MAX_FILEREF_BYTES} byte limit`);
     }
-    const content = fs.readFileSync(resolved, "utf8");
+    const raw = await backend.readBytes(target, { maxBytes: MAX_FILEREF_BYTES + 1 });
+    if (raw.length > MAX_FILEREF_BYTES) {
+      throw new Error(`workflow file reference '${relPath}' exceeds ${MAX_FILEREF_BYTES} byte limit`);
+    }
+    const content = Buffer.from(raw).toString("utf8");
     const lines = content.split(/\r?\n/);
     const { sliced, desc } = applyLineSlice(lines, rawSlice ?? "");
     const omitted = lines.length - sliced.length;
@@ -657,8 +673,10 @@ function expandFileRefs(text: string, hostContext: Record<string, unknown> | und
       omitted > 0
         ? `(upstream artifact \`${relPath}\`, ${lines.length} lines, showing ${desc}; ${omitted} lines omitted — use read_file('${relPath}') for full content)`
         : `(upstream artifact \`${relPath}\`, ${lines.length} lines, ${desc})`;
-    return `${head}\n\`\`\`\n${sliced.join("\n")}\n\`\`\``;
-  });
+    parts.push(`${head}\n\`\`\`\n${sliced.join("\n")}\n\`\`\``);
+  }
+  parts.push(text.slice(cursor));
+  return parts.join("");
 }
 
 const TEMPLATE_VAR_RE = /\{\{\s*([a-zA-Z_][\w-]*(?:\.[a-zA-Z_]\w*)?)\s*\}\}/g;
@@ -958,7 +976,7 @@ export async function executeWorkflowDriverBatch(
       if (spec.input) promptParts.push(spec.input);
       if (node.input) {
         const templated = interpolateTemplates(node.input, scopedResults, loopVars);
-        const expanded = expandFileRefs(
+        const expanded = await expandFileRefs(
           templated,
           batch.descriptor.host_context as Record<string, unknown> | undefined,
         );

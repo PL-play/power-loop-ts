@@ -123,7 +123,7 @@ function validateBashCommandScope(command: string, env: RuntimeEnv): string | nu
         const resolved = canonicalizePath(rawTarget);
         const allowed = allowlist.some((root) => {
           const rel = path.relative(root, resolved);
-          return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+          return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
         });
         if (!allowed) {
           return (
@@ -569,13 +569,10 @@ export function closeAllBashSessions(): void {
 
 export const BASH_TOOL_DEFINITION: ToolDefinition = {
   name: "bash",
-  usageHint:
-    "persistent session — cwd and env vars survive across calls. Use restart=true to reset. Avoid dangerous commands (rm -rf /, sudo).",
+  usageHint: "persistent bash session — cwd and env vars survive across calls. Set restart=true to reset.",
   description:
-    "View file contents -> read_file; find files -> glob; search content -> grep. Do not write these as " +
-    "cat/head/sed -n/ls/find/grep commands — bash is for running programs: builds, tests, scripts, package managers, git.\n" +
-    "Runs in a persistent bash session rooted at the workspace. Output is truncated, timeouts restart the shell " +
-    "to prevent leftover commands, and obviously dangerous privileged/device-level commands are blocked. Set " +
+    "Run a shell command in a persistent bash session rooted at the workspace. Output is truncated, timeouts restart " +
+    "the shell to prevent leftover commands, and obviously dangerous privileged/device-level commands are blocked. Set " +
     "restart=true to reset the session.",
   inputSchema: {
     type: "object",

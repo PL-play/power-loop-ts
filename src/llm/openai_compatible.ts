@@ -1,4 +1,5 @@
 import { coerceCapabilities, type ModelCapabilities } from "./capabilities.js";
+import type { AttachmentReader } from "./multimodal.js";
 import { createIdleTimeout, type IdleTimeoutHandle, parseSseStream } from "./sse.js";
 import {
   applyOpenAIThinking,
@@ -225,6 +226,7 @@ export class OpenAICompatibleChatClient implements LLMService {
     reason: boolean | null;
     reasoningEffort: ReasoningEffort | null;
     headers: Record<string, string>;
+    attachmentReader: AttachmentReader | null;
   };
   readonly capabilities: ModelCapabilities;
   private readonly fetchImpl: typeof globalThis.fetch;
@@ -244,27 +246,30 @@ export class OpenAICompatibleChatClient implements LLMService {
       reason: config.reason ?? null,
       reasoningEffort: normalizeReasoningEffort(config.reasoningEffort),
       headers: config.headers ? { ...config.headers } : {},
+      attachmentReader: config.attachmentReader ?? null,
     };
     this.capabilities = coerceCapabilities(config.capabilities, config.model).forModel(config.model);
     this.fetchImpl = config.fetch ?? globalThis.fetch;
   }
 
-  private buildPayload(
+  private async buildPayload(
     request: LLMRequest,
     stream: boolean,
-  ): {
+  ): Promise<{
     payload: Record<string, unknown>;
     model: string;
     injectedReason: boolean | null;
     injectedEffort: ReasoningEffort | null;
     injectedReasoningEffort: boolean;
-  } {
+  }> {
     const model = request.model || this.config.model;
     const caps = this.capabilities.forModel(model);
     const prepared = request.withStructuredFallback(caps);
     let payload: Record<string, unknown> = {
       model,
-      messages: prepared.toMessages(caps),
+      messages: await prepared.toMessagesAsync(caps, {
+        attachmentReader: this.config.attachmentReader,
+      }),
       temperature: prepared.temperature ?? this.config.temperature,
       max_tokens: prepared.maxTokens ?? this.config.maxTokens,
       stream,
@@ -699,7 +704,7 @@ export class OpenAICompatibleChatClient implements LLMService {
   }
 
   async *stream(request: LLMRequest): AsyncIterable<LLMStreamChunk> {
-    const built = this.buildPayload(request, true);
+    const built = await this.buildPayload(request, true);
     const startedAt = Date.now();
     const deadlineMs = startedAt + Math.max(100, Math.trunc(this.config.timeoutS * 1000));
     const { resp, idle } = await this.fetchWithThinkingFallback(built, request.signal, startedAt, deadlineMs);
@@ -720,7 +725,7 @@ export class OpenAICompatibleChatClient implements LLMService {
       let emittedAnyDelta = false;
       try {
         if (!this.config.stream) {
-          const built = this.buildPayload(request, false);
+          const built = await this.buildPayload(request, false);
           const { resp, idle } = await this.fetchOnceWithThinkingFallback(
             built,
             request.signal,
@@ -768,7 +773,7 @@ export class OpenAICompatibleChatClient implements LLMService {
           return response;
         }
 
-        const built = this.buildPayload(request, true);
+        const built = await this.buildPayload(request, true);
         const { resp, idle } = await this.fetchOnceWithThinkingFallback(
           built,
           request.signal,

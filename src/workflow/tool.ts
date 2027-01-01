@@ -12,8 +12,10 @@ import {
 } from "../canonical/identifiers.js";
 import { canonicalJson, sha256Canonical } from "../canonical/json.js";
 import { getToolRuntimeContext, type ToolDefinition, type ToolRegistry } from "../core/tools.js";
+import { parseDocument } from "yaml";
 import { asInt } from "../store/db.js";
-import { canonicalizePath, getRuntimeEnv, RuntimeEnvError, safePath } from "../tools/env.js";
+import { getRuntimeEnv, RuntimeEnvError, safePath } from "../tools/env.js";
+import { isLocalFileBackend } from "../tools/file_backend.js";
 import {
   getJournalEntry,
   listWorkflowNodeEntries,
@@ -120,50 +122,83 @@ function normalizePorts(
   };
 }
 
-function readWorkspaceFile(ref: string): string {
+async function readWorkspaceFile(ref: string): Promise<string> {
   if (typeof ref !== "string" || !ref.trim()) {
     throw new WorkflowToolInputError("workflow_file_required");
   }
   const env = getRuntimeEnv();
-  const wsDir = canonicalizePath(env.requireWorkspaceDir());
-  let resolved: string;
+  const backend = env.effectiveFileBackend;
+  let target: ReturnType<typeof backend.resolveTarget>;
   try {
-    resolved = safePath(ref.trim(), "r", env);
+    target = backend.resolveTarget(ref.trim(), env, "read");
   } catch {
     throw new WorkflowToolInputError("workflow_file_outside_workspace");
   }
-  const rel = path.relative(wsDir, resolved);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+  if (target.rootKind !== "workspace") {
     throw new WorkflowToolInputError("workflow_file_outside_workspace");
   }
-  let st: fs.Stats;
-  try {
-    st = fs.statSync(resolved);
-  } catch {
-    throw new WorkflowToolInputError("workflow_file_not_found");
-  }
-  if (!st.isFile()) {
+  const st = await backend.stat(target);
+  if (!st || !st.isFile) {
     throw new WorkflowToolInputError("workflow_file_not_found");
   }
   if (st.size > MAX_FILE_BYTES) {
     throw new WorkflowToolInputError("workflow_file_too_large");
   }
-  return fs.readFileSync(resolved, "utf8");
+  const raw = await backend.readBytes(target, { maxBytes: MAX_FILE_BYTES + 1 });
+  if (raw.length > MAX_FILE_BYTES) {
+    throw new WorkflowToolInputError("workflow_file_too_large");
+  }
+  return Buffer.from(raw).toString("utf8");
 }
 
-function loadWorkspaceSpec(
+function collectYamlFilePromptRefs(rawYaml: string): string[] {
+  const refs = new Set<string>();
+  try {
+    const doc = parseDocument(rawYaml, { schema: "core" });
+    const parsed = doc.toJS() as unknown;
+    const visit = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (const item of node) visit(item);
+        return;
+      }
+      const obj = node as Record<string, unknown>;
+      if (typeof obj.uses === "string" && obj.uses.startsWith("file:")) {
+        const rel = obj.uses.slice("file:".length).trim();
+        if (rel) refs.add(rel);
+      }
+      for (const v of Object.values(obj)) visit(v);
+    };
+    visit(parsed);
+  } catch {
+    // Let compileWorkflowYaml surface syntax errors cleanly
+  }
+  return [...refs];
+}
+
+async function loadWorkspaceSpec(
   ref: string,
   args: Record<string, unknown>,
   options?: { path?: string[] | null },
-): WorkflowSpec {
+): Promise<WorkflowSpec> {
   if (typeof ref !== "string" || (!ref.endsWith(".yaml") && !ref.endsWith(".yml"))) {
     throw new WorkflowToolInputError("workflow_yaml_file_required");
   }
-  const rawYaml = readWorkspaceFile(ref);
+  const rawYaml = await readWorkspaceFile(ref);
+  const prefetched = new Map<string, string>();
+  for (const relPath of collectYamlFilePromptRefs(rawYaml)) {
+    prefetched.set(relPath, await readWorkspaceFile(relPath));
+  }
   try {
     const dict = compileWorkflowYaml(rawYaml, {
       args,
-      fileResolver: readWorkspaceFile,
+      fileResolver: (relPath: string) => {
+        const hit = prefetched.get(relPath);
+        if (hit === undefined) {
+          throw new WorkflowToolInputError("workflow_file_not_found");
+        }
+        return hit;
+      },
       path: options?.path ?? null,
     });
     return WorkflowSpec.fromJson(dict as unknown as Record<string, unknown>);
@@ -774,8 +809,19 @@ async function readWorkflowLogs(
   if (outputFile) {
     try {
       const env = getRuntimeEnv();
-      const targetPath = safePath(String(outputFile).trim(), "w", env);
-      const rawLexical = path.resolve(env.requireWorkspaceDir(), String(outputFile).trim());
+      const outRaw = String(outputFile).trim();
+      const text = records.map((r) => JSON.stringify(r)).join("\n") + (records.length > 0 ? "\n" : "");
+      if (!isLocalFileBackend(env.fileBackend)) {
+        const backend = env.effectiveFileBackend;
+        const target = backend.resolveTarget(outRaw, env, "write");
+        if (await backend.lstat(target)) {
+          throw new WorkflowToolInputError("workflow_export_path_exists");
+        }
+        await backend.writeBytes(target, Buffer.from(text, "utf8"), { mode: 0o600, mkdirp: true });
+        return { status: "exported", path: String(outputFile), records: records.length };
+      }
+      const targetPath = safePath(outRaw, "w", env);
+      const rawLexical = path.resolve(env.requireWorkspaceDir(), outRaw);
       try {
         fs.lstatSync(rawLexical);
         throw new WorkflowToolInputError("workflow_export_path_exists");
@@ -783,7 +829,6 @@ async function readWorkflowLogs(
         if (e instanceof WorkflowToolInputError) throw e;
       }
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-      const text = records.map((r) => JSON.stringify(r)).join("\n") + (records.length > 0 ? "\n" : "");
       const fd = fs.openSync(targetPath, "wx", 0o600);
       try {
         fs.writeFileSync(fd, text, "utf8");

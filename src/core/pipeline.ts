@@ -478,7 +478,12 @@ export class AgentPipeline {
   async runTurn(
     batch: ClaimedBatch,
     port: RuntimeInputStore,
-    options: { signal?: AbortSignal; deliverToParent?: boolean; messagedTargets?: Set<string> } = {},
+    options: {
+      signal?: AbortSignal;
+      deliverToParent?: boolean;
+      messagedTargets?: Set<string>;
+      onBeforeFinal?: () => Promise<void>;
+    } = {},
   ): Promise<AgentLoopResult> {
     const sid = batch.target.session_id;
     const store = port.store;
@@ -955,6 +960,10 @@ export class AgentPipeline {
             storeId: store.storeId,
           })
         : null;
+
+    if (options.onBeforeFinal) {
+      await options.onBeforeFinal();
+    }
 
     const finalBatch = await port.final(batch, {
       status: execResult.status,

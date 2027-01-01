@@ -1,7 +1,12 @@
 import { PowerLoopError } from "../canonical/errors.js";
 import { canonicalJson } from "../canonical/json.js";
 import { coerceCapabilities, type ModelCapabilities, type ModelCapabilitiesInput } from "./capabilities.js";
-import { renderMessageContent } from "./multimodal.js";
+import {
+  type AttachmentReader,
+  type RenderMessageContentOptions,
+  renderMessageContent,
+  renderMessageContentAsync,
+} from "./multimodal.js";
 import type { ReasoningEffort } from "./thinking_control.js";
 import { emptyUsage, type LLMTokenUsage } from "./usage.js";
 
@@ -290,6 +295,55 @@ export class LLMRequest {
     }
     return out;
   }
+
+  /**
+   * Async counterpart of `toMessages` supporting remote/diskless `AttachmentReader`
+   * and `RuntimeEnv.fileBackend` multimodal attachment loading.
+   */
+  async toMessagesAsync(
+    capabilities?: ModelCapabilities | ModelCapabilitiesInput | Record<string, unknown> | null,
+    options: RenderMessageContentOptions = {},
+  ): Promise<Record<string, unknown>[]> {
+    const caps = coerceCapabilities(capabilities, this.model ?? "").forModel(this.model);
+    const out: Record<string, unknown>[] = [];
+    if (this.systemPrompt) {
+      out.push({ role: "system", content: this.systemPrompt });
+    }
+    let seenNonSystem = false;
+    for (const rawMsg of this.messages) {
+      const msg: Record<string, unknown> = { ...rawMsg };
+      if (msg.role === "system") {
+        if (seenNonSystem) {
+          msg.role = "user";
+          const prefix =
+            typeof msg.name === "string" && msg.name.startsWith("memory_")
+              ? "[Recalled Memory]\n"
+              : "[System Context]\n";
+          if (typeof msg.content === "string") {
+            msg.content = `${prefix}${msg.content}`;
+          } else if (Array.isArray(msg.content)) {
+            msg.content = [{ type: "text", text: prefix }, ...msg.content];
+          }
+        }
+      } else {
+        seenNonSystem = true;
+      }
+      delete msg.thinking_blocks;
+      if ("content" in msg) {
+        msg.content = await renderMessageContentAsync(msg.content, String(msg.role || "user"), caps, options);
+      }
+      if (Array.isArray(msg.tool_calls)) {
+        msg.tool_calls = msg.tool_calls.map((c) => {
+          if (c && typeof c === "object" && !("type" in c && (c as Record<string, unknown>).type)) {
+            return { ...(c as Record<string, unknown>), type: "function" };
+          }
+          return c;
+        });
+      }
+      out.push(msg);
+    }
+    return out;
+  }
 }
 
 export interface LLMStreamChunk {
@@ -379,6 +433,7 @@ export interface OpenAICompatibleChatConfig {
   stream?: boolean;
   headers?: Record<string, string>;
   fetch?: typeof globalThis.fetch;
+  attachmentReader?: AttachmentReader | null;
 }
 
 export interface AnthropicChatConfig {
@@ -397,4 +452,5 @@ export interface AnthropicChatConfig {
   anthropicVersion?: string;
   headers?: Record<string, string>;
   fetch?: typeof globalThis.fetch;
+  attachmentReader?: AttachmentReader | null;
 }

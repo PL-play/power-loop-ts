@@ -1,5 +1,9 @@
 import { coerceCapabilities, ModelCapabilities } from "./capabilities.js";
-import { renderMessageContent } from "./multimodal.js";
+import {
+  type AttachmentReader,
+  renderMessageContentAsync,
+  type RenderMessageContentOptions,
+} from "./multimodal.js";
 import { HttpStatusError } from "./openai_compatible.js";
 import { createIdleTimeout, type IdleTimeoutHandle, parseSseStream } from "./sse.js";
 import {
@@ -204,10 +208,11 @@ function toAnthropicContentBlocks(content: unknown): Record<string, unknown>[] {
   return blocks;
 }
 
-function buildAnthropicMessages(
+async function buildAnthropicMessagesAsync(
   request: LLMRequest,
   caps: ModelCapabilities,
-): { system: string | undefined; messages: Record<string, unknown>[] } {
+  options?: RenderMessageContentOptions,
+): Promise<{ system: string | undefined; messages: Record<string, unknown>[] }> {
   const systemParts: string[] = [];
   if (request.systemPrompt) systemParts.push(request.systemPrompt);
   const out: Record<string, unknown>[] = [];
@@ -238,7 +243,7 @@ function buildAnthropicMessages(
     }
     if (raw.role === "user") {
       seenNonSystem = true;
-      const rendered = renderMessageContent(raw.content, "user", caps);
+      const rendered = await renderMessageContentAsync(raw.content, "user", caps, options);
       const blocks = toAnthropicContentBlocks(rendered);
       const prev = out[out.length - 1];
       if (prev && prev.role === "user" && Array.isArray(prev.content)) {
@@ -378,6 +383,7 @@ export class AnthropicChatClient implements LLMService {
     thinkingBudgetTokens: number;
     hasExplicitThinkingBudget: boolean;
     headers: Record<string, string>;
+    attachmentReader: AttachmentReader | null;
   };
   readonly capabilities: ModelCapabilities;
   private readonly fetchImpl: typeof globalThis.fetch;
@@ -398,19 +404,20 @@ export class AnthropicChatClient implements LLMService {
       thinkingBudgetTokens: config.thinkingBudgetTokens ?? 2048,
       hasExplicitThinkingBudget: typeof config.thinkingBudgetTokens === "number",
       headers: config.headers ? { ...config.headers } : {},
+      attachmentReader: config.attachmentReader ?? null,
     };
     this.capabilities = coerceCapabilities(config.capabilities, config.model).forModel(config.model);
     this.fetchImpl = config.fetch ?? globalThis.fetch;
   }
 
-  private buildPayload(request: LLMRequest): {
+  private async buildPayload(request: LLMRequest): Promise<{
     payload: Record<string, unknown>;
     model: string;
     injectedReason: boolean | null;
     injectedEffort: ReasoningEffort | null;
     origTemperature: number;
     origMaxTokens: number;
-  } {
+  }> {
     const model = request.model || this.config.model;
     const caps = this.capabilities.forModel(model);
     // Anthropic Messages API does not accept OpenAI `response_format`; always project json_schema into `system`.
@@ -421,7 +428,9 @@ export class AnthropicChatClient implements LLMService {
       supportsJsonSchema: false,
     });
     const prepared = request.withStructuredFallback(fallbackCaps);
-    const { system, messages } = buildAnthropicMessages(prepared, caps);
+    const { system, messages } = await buildAnthropicMessagesAsync(prepared, caps, {
+      attachmentReader: this.config.attachmentReader,
+    });
     const origMaxTokens = prepared.maxTokens ?? this.config.maxTokens;
     const origTemperature = prepared.temperature ?? this.config.temperature;
     const basePayload: Record<string, unknown> = {
@@ -902,7 +911,7 @@ export class AnthropicChatClient implements LLMService {
   }
 
   async *stream(request: LLMRequest): AsyncIterable<LLMStreamChunk> {
-    const built = this.buildPayload(request);
+    const built = await this.buildPayload(request);
     const startedAt = Date.now();
     const deadlineMs = startedAt + Math.max(100, Math.trunc(this.config.timeoutS * 1000));
     const { resp, idle } = await this.fetchWithThinkingFallback(built, request.signal, startedAt, deadlineMs);
@@ -920,7 +929,7 @@ export class AnthropicChatClient implements LLMService {
       let streamStarted = false;
       let emittedAnyDelta = false;
       try {
-        const built = this.buildPayload(request);
+        const built = await this.buildPayload(request);
         const { resp, idle } = await this.fetchOnceWithThinkingFallback(
           built,
           request.signal,

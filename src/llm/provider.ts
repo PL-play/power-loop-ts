@@ -1,6 +1,7 @@
 import { AnthropicChatClient } from "./anthropic.js";
 import type { ModelCapabilitiesInput } from "./capabilities.js";
 import { EchoLLMService } from "./echo.js";
+import type { AttachmentReader } from "./multimodal.js";
 import { OpenAICompatibleChatClient } from "./openai_compatible.js";
 import { normalizeReasoningEffort, type ReasoningEffort } from "./thinking_control.js";
 import type { AnthropicChatConfig, LLMService, OpenAICompatibleChatConfig } from "./types.js";
@@ -23,6 +24,7 @@ export interface LLMProviderConfigInit {
   reason?: boolean | null;
   reasoningEffort?: ReasoningEffort | null;
   fetch?: typeof globalThis.fetch;
+  attachmentReader?: AttachmentReader | null;
 }
 
 export class LLMProviderConfig {
@@ -40,6 +42,7 @@ export class LLMProviderConfig {
   readonly reason: boolean | null;
   readonly reasoningEffort: ReasoningEffort | null;
   readonly fetch?: typeof globalThis.fetch;
+  readonly attachmentReader?: AttachmentReader | null;
 
   constructor(init: LLMProviderConfigInit) {
     const missing: string[] = [];
@@ -63,6 +66,7 @@ export class LLMProviderConfig {
     this.reason = init.reason ?? null;
     this.reasoningEffort = normalizeReasoningEffort(init.reasoningEffort);
     this.fetch = init.fetch;
+    this.attachmentReader = init.attachmentReader ?? null;
   }
 
   get isReady(): boolean {
@@ -85,6 +89,7 @@ export class LLMProviderConfig {
       reason: patch.reason !== undefined ? patch.reason : this.reason,
       reasoningEffort: patch.reasoningEffort !== undefined ? patch.reasoningEffort : this.reasoningEffort,
       fetch: patch.fetch ?? this.fetch,
+      attachmentReader: patch.attachmentReader !== undefined ? patch.attachmentReader : this.attachmentReader,
     });
   }
 
@@ -163,6 +168,7 @@ export class LLMProviderConfig {
       reason: this.reason,
       reasoningEffort: this.reasoningEffort,
       fetch: this.fetch,
+      attachmentReader: this.attachmentReader,
     };
   }
 
@@ -179,6 +185,7 @@ export class LLMProviderConfig {
       reason: this.reason,
       reasoningEffort: this.reasoningEffort,
       fetch: this.fetch,
+      attachmentReader: this.attachmentReader,
     };
   }
 }

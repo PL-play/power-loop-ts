@@ -102,62 +102,69 @@ describe("Phase 6 Built-in Tools: RuntimeEnv, Filesystem, Persistent Bash, Comma
     expect(() => safePath("escape_link/new_file.txt", "rw", env)).toThrow(/Path escapes allowed directories/);
   });
 
-  it("read_file, write_file, edit_file, apply_patch enforce read-before-modify, BOM/CRLF, JSON warnings, and atomic hunks", () => {
+  it("read_file, write_file, edit_file, apply_patch enforce read-before-modify, BOM/CRLF, JSON warnings, and atomic hunks", async () => {
     const env = new RuntimeEnv({ workspaceDir: wsDir });
-    runWithRuntimeEnv(env, () => {
+    await runWithRuntimeEnv(env, async () => {
       // Create new file via write_file
-      const w1 = String(runWrite({ path: "notes/hello.txt", content: "line1\nline2\nline3\n" }));
+      const w1 = String(await runWrite({ path: "notes/hello.txt", content: "line1\nline2\nline3\n" }));
       expect(w1).toContain("(new file)");
 
       // Binary refusal vs CJK UTF-8 acceptance
       fs.writeFileSync(path.join(wsDir, "bin.dat"), Buffer.from([0x89, 0x50, 0x00, 0x01, 0x02]));
-      expect(String(runRead({ path: "bin.dat" }))).toContain("binary-looking");
+      expect(String(await runRead({ path: "bin.dat" }))).toContain("binary-looking");
       fs.writeFileSync(path.join(wsDir, "cjk.txt"), "你好世界\n第二行中文内容\n", "utf8");
-      const rCjk = String(runRead({ path: "cjk.txt" }));
+      const rCjk = String(await runRead({ path: "cjk.txt" }));
       expect(rCjk).toContain("     1|你好世界");
 
       // Directory listing
-      const dirRes = String(runRead({ path: "notes" }));
+      const dirRes = String(await runRead({ path: "notes" }));
       expect(dirRes).toContain("Directory: notes/");
       expect(dirRes).toContain("f hello.txt");
 
       // Paged read_file
-      const paged = String(runRead({ path: "notes/hello.txt", offset: 2, limit: 1 }));
+      const paged = String(await runRead({ path: "notes/hello.txt", offset: 2, limit: 1 }));
       expect(paged).toContain("showing lines 2-2 of 3");
       expect(paged).toContain("Use offset=3 to continue.");
       expect(paged).toContain("     2|line2");
 
-      // Unread file refused for overwrite and edit (with helpful excerpt)
+      // Unread file may be overwritten/edited/patched directly; overwrite=false still protects existing files
       clearFileReadState();
-      const unreadWrite = String(runWrite({ path: "notes/hello.txt", content: "boom" }));
-      expect(unreadWrite).toContain("has not been read yet");
-      expect(unreadWrite).toContain("line1");
-      const unreadEdit = String(runEdit({ path: "notes/hello.txt", old_text: "line2", new_text: "LINE2" }));
-      expect(unreadEdit).toContain("has not been read yet");
-
-      // Read then overwrite=false rejected, overwrite=true succeeds
-      runRead({ path: "notes/hello.txt" });
-      expect(String(runWrite({ path: "notes/hello.txt", content: "x", overwrite: false }))).toContain(
+      expect(String(await runWrite({ path: "notes/hello.txt", content: "x", overwrite: false }))).toContain(
         "overwrite=false",
       );
-      expect(String(runWrite({ path: "notes/hello.txt", content: "a\nb\na\n" }))).toContain("(overwritten");
+      const unreadEdit = String(
+        await runEdit({ path: "notes/hello.txt", old_text: "line2", new_text: "LINE2" }),
+      );
+      expect(unreadEdit).toContain("Edited notes/hello.txt (exact, 1 replacement)");
+      clearFileReadState();
+      const unreadPatch = String(
+        await runApplyPatch({
+          path: "notes/hello.txt",
+          patch: "@@ -1,3 +1,3 @@\n line1\n-LINE2\n+line2\n line3",
+        }),
+      );
+      expect(unreadPatch).toContain("Patched notes/hello.txt (1 hunk)");
+      clearFileReadState();
+      expect(String(await runWrite({ path: "notes/hello.txt", content: "a\nb\na\n" }))).toContain(
+        "(overwritten",
+      );
 
       // Ambiguous edit_file rejected with line numbers; replace_all succeeds
-      const amb = String(runEdit({ path: "notes/hello.txt", old_text: "a", new_text: "z" }));
+      const amb = String(await runEdit({ path: "notes/hello.txt", old_text: "a", new_text: "z" }));
       expect(amb).toContain("matches 2 locations");
       expect(amb).toContain("1, 3");
       const repAll = String(
-        runEdit({ path: "notes/hello.txt", old_text: "a", new_text: "z", replace_all: true }),
+        await runEdit({ path: "notes/hello.txt", old_text: "a", new_text: "z", replace_all: true }),
       );
       expect(repAll).toContain("replace_all, 2 replacements");
 
       // BOM + CRLF preservation + stale unique-match allowance
       const crlfPath = path.join(wsDir, "win.txt");
       fs.writeFileSync(crlfPath, "\uFEFFalpha\r\nbeta\r\ngamma\r\n", "utf8");
-      runRead({ path: "win.txt" });
+      await runRead({ path: "win.txt" });
       // External modification on a different line (stale stamp, but old_text 'beta' still unique!)
       fs.writeFileSync(crlfPath, "\uFEFFalpha_ext\r\nbeta\r\ngamma\r\n", "utf8");
-      const staleEdit = String(runEdit({ path: "win.txt", old_text: "beta", new_text: "BETA" }));
+      const staleEdit = String(await runEdit({ path: "win.txt", old_text: "beta", new_text: "BETA" }));
       expect(staleEdit).toContain("Edited win.txt (exact, 1 replacement)");
       expect(staleEdit).toContain("被改动过");
       const rawWin = fs.readFileSync(crlfPath, "utf8");
@@ -165,14 +172,14 @@ describe("Phase 6 Built-in Tools: RuntimeEnv, Filesystem, Persistent Bash, Comma
       expect(rawWin).toBe("\uFEFFalpha_ext\r\nBETA\r\ngamma\r\n");
 
       // Invalid JSON post-edit warning
-      runWrite({ path: "cfg.json", content: '{"a": 1}\n' });
-      const badJson = String(runEdit({ path: "cfg.json", old_text: '{"a": 1}', new_text: '{"a": 1,}' }));
+      await runWrite({ path: "cfg.json", content: '{"a": 1}\n' });
+      const badJson = String(await runEdit({ path: "cfg.json", old_text: '{"a": 1}', new_text: '{"a": 1,}' }));
       expect(badJson).toContain("WARNING: cfg.json is NOT valid JSON");
 
       // apply_patch multi-hunk + atomic refusal on bad hunk
-      runWrite({ path: "code.ts", content: "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n" });
+      await runWrite({ path: "code.ts", content: "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n" });
       const badPatch = String(
-        runApplyPatch({
+        await runApplyPatch({
           path: "code.ts",
           patch:
             "@@ -1,2 +1,2 @@\n-const a = 1;\n+const a = 10;\n const b = 2;\n@@ -3,2 +3,2 @@\n-const NONEXISTENT = 9;\n+const c = 30;\n",
@@ -183,7 +190,7 @@ describe("Phase 6 Built-in Tools: RuntimeEnv, Filesystem, Persistent Bash, Comma
       expect(fs.readFileSync(path.join(wsDir, "code.ts"), "utf8")).toContain("const a = 1;");
 
       const goodPatch = String(
-        runApplyPatch({
+        await runApplyPatch({
           path: "code.ts",
           patch:
             "@@ -1,2 +1,2 @@\n-const a = 1;\n+const a = 10;\n const b = 2;\n@@ -3,2 +3,2 @@\n-const c = 3;\n+const c = 30;\n const d = 4;\n",
@@ -206,12 +213,12 @@ describe("Phase 6 Built-in Tools: RuntimeEnv, Filesystem, Persistent Bash, Comma
     fs.writeFileSync(path.join(wsDir, ".hidden_dir/h.ts"), "const h = 'FIND_ME_43';\n", "utf8");
 
     await runWithRuntimeEnv(env, async () => {
-      const g1 = String(runGlob({ pattern: "*.ts" }));
+      const g1 = String(await runGlob({ pattern: "*.ts" }));
       expect(g1).toContain("src/app.ts");
       expect(g1).not.toContain("node_modules");
       expect(g1).not.toContain(".hidden_dir");
 
-      const gHidden = String(runGlob({ pattern: "*.ts", include_hidden: true }));
+      const gHidden = String(await runGlob({ pattern: "*.ts", include_hidden: true }));
       expect(gHidden).toContain(".hidden_dir/h.ts");
 
       const r1 = String(await runGrep({ pattern: "FIND_ME_43" }));

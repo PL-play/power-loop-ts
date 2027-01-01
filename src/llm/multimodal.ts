@@ -1,6 +1,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { getRuntimeEnv } from "../tools/env.js";
+import { isLocalFileBackend, lexicalCanonicalizePath } from "../tools/file_backend.js";
 import type { ModelCapabilities } from "./capabilities.js";
+
+export type AttachmentReader = (ref: AttachmentRef) => Promise<Uint8Array | null>;
+
+export interface RenderMessageContentOptions {
+  attachmentReader?: AttachmentReader | null;
+}
 
 export interface AttachmentRef {
   path: string;
@@ -49,16 +57,30 @@ export function guessMimeType(filePath: string): string {
 }
 
 export function createAttachmentRef(filePath: string, options: { ref?: string } = {}): AttachmentRef {
-  const resolved = path.resolve(filePath);
-  const mimeType = guessMimeType(resolved);
+  const trimmed = filePath.trim();
+  let normalized: string;
+  if (
+    trimmed.startsWith("@workspace/") ||
+    trimmed === "@workspace" ||
+    trimmed.startsWith("@home/") ||
+    trimmed === "@home"
+  ) {
+    normalized = trimmed;
+  } else {
+    const env = getRuntimeEnv();
+    normalized = isLocalFileBackend(env.fileBackend)
+      ? path.resolve(trimmed)
+      : lexicalCanonicalizePath(trimmed);
+  }
+  const mimeType = guessMimeType(normalized);
   const kind: AttachmentRef["kind"] = mimeType.startsWith("image/")
     ? "image"
     : mimeType === "application/pdf"
       ? "pdf"
       : "other";
   return {
-    path: resolved,
-    filename: path.basename(resolved),
+    path: normalized,
+    filename: path.basename(normalized),
     mime_type: mimeType,
     kind,
     ref: options.ref ?? "",
@@ -205,45 +227,59 @@ function readAttachmentBuffer(filePath: string): Buffer {
   }
 }
 
-function renderImageAttachment(ref: AttachmentRef, capabilities: ModelCapabilities): PreparedAttachment {
-  const normMime = normalizeImageMime(ref.mime_type);
-  if (capabilities.supportsImageInput === true && NATIVE_IMAGE_MIME_TYPES.has(normMime)) {
-    try {
-      const buf = readAttachmentBuffer(ref.path);
-      if (typeof capabilities.maxImageEdge === "number" && capabilities.maxImageEdge > 0) {
-        const dims = readImageDimensions(buf, normMime);
-        if (dims && Math.max(dims.width, dims.height) > capabilities.maxImageEdge) {
-          const text =
-            `[图片 ${describeAttachmentRef(ref)}（${dims.width}x${dims.height} 超过模型最大边长限制 ${capabilities.maxImageEdge}px）` +
-            "——已降级为文本占位以免请求被上游拒绝；请缩放后再查看。]";
-          return {
-            ref,
-            textFallback: text,
-            renderedParts: [{ type: "text", text }],
-            strategy: "image-unsupported",
-          };
-        }
-      }
-      const url = `data:${normMime};base64,${buf.toString("base64")}`;
-      return {
-        ref,
-        textFallback: "",
-        renderedParts: [{ type: "image_url", image_url: { url } }],
-        strategy: "native-image",
-      };
-    } catch {
+function renderImageBuffer(
+  ref: AttachmentRef,
+  normMime: string,
+  buf: Buffer,
+  capabilities: ModelCapabilities,
+): PreparedAttachment {
+  if (buf.length > MAX_ATTACHMENT_BYTES) {
+    const text =
+      `[图片 ${describeAttachmentRef(ref)}——**这个文件读不到，你没有看到它的内容**。` +
+      "不要凭空描述这张图；需要看就按上面的坐标用视觉工具重新取它。]";
+    return {
+      ref,
+      textFallback: text,
+      renderedParts: [{ type: "text", text }],
+      strategy: "image-unreadable",
+    };
+  }
+  if (typeof capabilities.maxImageEdge === "number" && capabilities.maxImageEdge > 0) {
+    const dims = readImageDimensions(buf, normMime);
+    if (dims && Math.max(dims.width, dims.height) > capabilities.maxImageEdge) {
       const text =
-        `[图片 ${describeAttachmentRef(ref)}——**这个文件读不到，你没有看到它的内容**。` +
-        "不要凭空描述这张图；需要看就按上面的坐标用视觉工具重新取它。]";
+        `[图片 ${describeAttachmentRef(ref)}（${dims.width}x${dims.height} 超过模型最大边长限制 ${capabilities.maxImageEdge}px）` +
+        "——已降级为文本占位以免请求被上游拒绝；请缩放后再查看。]";
       return {
         ref,
         textFallback: text,
         renderedParts: [{ type: "text", text }],
-        strategy: "image-unreadable",
+        strategy: "image-unsupported",
       };
     }
   }
+  const url = `data:${normMime};base64,${buf.toString("base64")}`;
+  return {
+    ref,
+    textFallback: "",
+    renderedParts: [{ type: "image_url", image_url: { url } }],
+    strategy: "native-image",
+  };
+}
 
+function unreadableImageFallback(ref: AttachmentRef): PreparedAttachment {
+  const text =
+    `[图片 ${describeAttachmentRef(ref)}——**这个文件读不到，你没有看到它的内容**。` +
+    "不要凭空描述这张图；需要看就按上面的坐标用视觉工具重新取它。]";
+  return {
+    ref,
+    textFallback: text,
+    renderedParts: [{ type: "text", text }],
+    strategy: "image-unreadable",
+  };
+}
+
+function unsupportedImageFallback(ref: AttachmentRef): PreparedAttachment {
   const text =
     `[图片 ${describeAttachmentRef(ref)}——**当前模型看不了该图片（格式不受原生支持或模型不支持图片输入），你没有看到它的内容**。` +
     "不要凭空描述这张图；需要时由可看图的工具或转换格式后按上面的坐标回取原图。]";
@@ -255,22 +291,66 @@ function renderImageAttachment(ref: AttachmentRef, capabilities: ModelCapabiliti
   };
 }
 
-export function prepareAttachment(
-  refPayload: Record<string, unknown>,
+function renderImageAttachment(ref: AttachmentRef, capabilities: ModelCapabilities): PreparedAttachment {
+  const normMime = normalizeImageMime(ref.mime_type);
+  if (capabilities.supportsImageInput === true && NATIVE_IMAGE_MIME_TYPES.has(normMime)) {
+    try {
+      const buf = readAttachmentBuffer(ref.path);
+      return renderImageBuffer(ref, normMime, buf, capabilities);
+    } catch {
+      return unreadableImageFallback(ref);
+    }
+  }
+  return unsupportedImageFallback(ref);
+}
+
+async function defaultAsyncAttachmentRead(ref: AttachmentRef): Promise<Uint8Array | null> {
+  const env = getRuntimeEnv();
+  if (!isLocalFileBackend(env.fileBackend)) {
+    const backend = env.effectiveFileBackend;
+    const target = backend.resolveTarget(ref.path, env, "read");
+    const st = await backend.stat(target);
+    if (!st || !st.isFile || st.size > MAX_ATTACHMENT_BYTES) {
+      return null;
+    }
+    const raw = await backend.readBytes(target, { maxBytes: MAX_ATTACHMENT_BYTES + 1 });
+    if (raw.length > MAX_ATTACHMENT_BYTES) return null;
+    return raw;
+  }
+  return readAttachmentBuffer(ref.path);
+}
+
+async function renderImageAttachmentAsync(
+  ref: AttachmentRef,
   capabilities: ModelCapabilities,
-): PreparedAttachment {
+  reader?: AttachmentReader | null,
+): Promise<PreparedAttachment> {
+  const normMime = normalizeImageMime(ref.mime_type);
+  if (capabilities.supportsImageInput === true && NATIVE_IMAGE_MIME_TYPES.has(normMime)) {
+    try {
+      const raw = reader ? await reader(ref) : await defaultAsyncAttachmentRead(ref);
+      if (raw == null) return unreadableImageFallback(ref);
+      const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      return renderImageBuffer(ref, normMime, buf, capabilities);
+    } catch {
+      return unreadableImageFallback(ref);
+    }
+  }
+  return unsupportedImageFallback(ref);
+}
+
+function parseAttachmentRefPayload(refPayload: Record<string, unknown>): AttachmentRef {
   const rawPath = String(refPayload.path ?? "");
-  const ref: AttachmentRef = {
+  return {
     path: rawPath,
     filename: String(refPayload.filename || path.basename(rawPath || "attachment")),
     mime_type: String(refPayload.mime_type || guessMimeType(rawPath)),
     kind: (refPayload.kind as AttachmentRef["kind"]) || "other",
     ref: String(refPayload.ref ?? ""),
   };
+}
 
-  if (ref.kind === "image") {
-    return renderImageAttachment(ref, capabilities);
-  }
+function renderNonImageAttachment(ref: AttachmentRef): PreparedAttachment {
   if (ref.kind === "pdf") {
     const text =
       `[PDF ${describeAttachmentRef(ref)}——运行环境没有 PDF 解析库，读不出文字，**你没有读到它的内容**。` +
@@ -282,7 +362,6 @@ export function prepareAttachment(
       strategy: "pdf-unreadable",
     };
   }
-
   const text =
     `[附件 ${describeAttachmentRef(ref)}（类型 ${ref.mime_type}）——**这个类型发不进上下文，` +
     "你没有读到它的内容**。不要凭空描述它；需要的话先把它转成图片或可提取文本的 PDF。]";
@@ -292,6 +371,46 @@ export function prepareAttachment(
     renderedParts: [{ type: "text", text }],
     strategy: "unsupported-type",
   };
+}
+
+export function prepareAttachment(
+  refPayload: Record<string, unknown>,
+  capabilities: ModelCapabilities,
+): PreparedAttachment {
+  const ref = parseAttachmentRefPayload(refPayload);
+  if (ref.kind === "image") {
+    return renderImageAttachment(ref, capabilities);
+  }
+  return renderNonImageAttachment(ref);
+}
+
+export async function prepareAttachmentAsync(
+  refPayload: Record<string, unknown>,
+  capabilities: ModelCapabilities,
+  options: RenderMessageContentOptions = {},
+): Promise<PreparedAttachment> {
+  const ref = parseAttachmentRefPayload(refPayload);
+  if (ref.kind === "image") {
+    return renderImageAttachmentAsync(ref, capabilities, options.attachmentReader);
+  }
+  return renderNonImageAttachment(ref);
+}
+
+function collapseRenderedParts(rendered: Record<string, unknown>[]): unknown {
+  const textParts = rendered
+    .filter((p) => p.type === "text")
+    .map((p) => String(p.text ?? ""))
+    .filter(Boolean);
+  const nonTextParts = rendered.filter((p) => p.type !== "text");
+
+  const joinedText = textParts.join("\n\n").trim();
+  if (nonTextParts.length === 0) {
+    return joinedText;
+  }
+  if (joinedText.length > 0) {
+    return [{ type: "text", text: joinedText }, ...nonTextParts];
+  }
+  return nonTextParts;
 }
 
 export function renderMessageContent(
@@ -332,18 +451,51 @@ export function renderMessageContent(
     rendered.push(b);
   }
 
-  const textParts = rendered
-    .filter((p) => p.type === "text")
-    .map((p) => String(p.text ?? ""))
-    .filter(Boolean);
-  const nonTextParts = rendered.filter((p) => p.type !== "text");
+  return collapseRenderedParts(rendered);
+}
 
-  const joinedText = textParts.join("\n\n").trim();
-  if (nonTextParts.length === 0) {
-    return joinedText;
+export async function renderMessageContentAsync(
+  content: unknown,
+  role: string,
+  capabilities: ModelCapabilities,
+  options: RenderMessageContentOptions = {},
+): Promise<unknown> {
+  if (!Array.isArray(content) || role !== "user") {
+    return content;
   }
-  if (joinedText.length > 0) {
-    return [{ type: "text", text: joinedText }, ...nonTextParts];
+
+  const rendered: Record<string, unknown>[] = [];
+  for (const block of content) {
+    if (typeof block === "string") {
+      rendered.push({ type: "text", text: block });
+      continue;
+    }
+    if (!block || typeof block !== "object") {
+      rendered.push({ type: "text", text: String(block) });
+      continue;
+    }
+    const b = block as Record<string, unknown>;
+    const btype = String(b.type ?? "");
+    if (btype === "text") {
+      const text = String(b.text ?? "");
+      if (text) rendered.push({ type: "text", text });
+      continue;
+    }
+    if (btype === "attachment") {
+      const prepared = await prepareAttachmentAsync(
+        (b.attachment ?? {}) as Record<string, unknown>,
+        capabilities,
+        options,
+      );
+      rendered.push(...prepared.renderedParts);
+      continue;
+    }
+    if (RAW_IMAGE_BLOCK_TYPES.has(btype) && !capabilities.seesImages) {
+      rendered.push({ type: "text", text: RAW_IMAGE_PLACEHOLDER });
+      continue;
+    }
+    rendered.push(b);
   }
-  return nonTextParts;
+
+  return collapseRenderedParts(rendered);
 }

@@ -8,14 +8,17 @@ import {
   type ToolRegistry,
 } from "../core/tools.js";
 import { canonicalizePath, getRuntimeEnv } from "./env.js";
+import {
+  isLocalFileBackend,
+  isSubpath,
+  type ResolvedFileTarget,
+  targetToLogicalPath,
+} from "./file_backend.js";
 
 export const LOAD_SKILL_DEFINITION: ToolDefinition = {
   name: "load_skill",
-  usageHint: "load specialized knowledge before tackling unfamiliar domains.",
-  description:
-    "Load the full content of a skill by name. " +
-    "Use this when you need detailed instructions for a specific domain. " +
-    "Param: name (string) — the skill name (e.g. 'python-expert').",
+  usageHint: "load a skill's full content by name.",
+  description: "Load the full content of a skill by name.",
   inputSchema: {
     type: "object",
     properties: {
@@ -101,8 +104,7 @@ export class SkillLoader {
       if (!fs.existsSync(skillFile)) continue;
       try {
         const realSkillFile = fs.realpathSync(skillFile);
-        const rel = path.relative(this.skillsDir, realSkillFile);
-        if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+        if (!isSubpath(realSkillFile, this.skillsDir)) continue;
         const text = fs.readFileSync(realSkillFile, "utf8");
         const { meta, body } = parseFrontmatter(text);
         this.skills.set(entry.name, {
@@ -172,7 +174,109 @@ function getSessionAllowedSkills(): Set<string> | null {
   return new Set(raw.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim()));
 }
 
-export const runLoadSkill: ToolHandler = (args) => {
+async function loadSkillFromRemoteBackend(name: string, explicitSkillsDir?: string | null): Promise<string> {
+  const env = getRuntimeEnv();
+  const effectiveEnv = explicitSkillsDir ? env.withOverrides({ skillsDir: explicitSkillsDir }) : env;
+  const skillsDir = effectiveEnv.requireSkillsDir();
+  const backend = effectiveEnv.effectiveFileBackend;
+  const clean = name.trim();
+  if (
+    !clean ||
+    clean.includes("\0") ||
+    clean.includes("/") ||
+    clean.includes("\\") ||
+    clean === "." ||
+    clean === ".."
+  ) {
+    return `Error: Unknown skill '${clean}'.`;
+  }
+  const skillTarget: ResolvedFileTarget = {
+    rootKind: "skills",
+    rootPath: skillsDir,
+    relPath: `${clean}/SKILL.md`,
+  };
+  const st = await backend.stat(skillTarget);
+  if (!st || !st.isFile) {
+    let avail = "(none)";
+    try {
+      const rootTarget: ResolvedFileTarget = { rootKind: "skills", rootPath: skillsDir, relPath: "" };
+      const entries = await backend.readdir(rootTarget);
+      const dirs = entries
+        .filter((e) => e.isDirectory && !e.isSymbolicLink && !e.name.startsWith("."))
+        .map((e) => e.name)
+        .sort();
+      if (dirs.length > 0) avail = dirs.join(", ");
+    } catch {
+      // ignore listing error
+    }
+    return `Error: Unknown skill '${clean}'. Available skills: ${avail}`;
+  }
+  const maxSkillBytes = 2 * 1024 * 1024;
+  const bytes = await backend.readBytes(skillTarget, { maxBytes: maxSkillBytes + 1 });
+  if (bytes.length > maxSkillBytes) {
+    return `Error: Skill '${clean}' exceeds ${maxSkillBytes} byte limit.`;
+  }
+  const text = Buffer.from(bytes).toString("utf8");
+  const { body } = parseFrontmatter(text);
+  const logicalSkillPath = targetToLogicalPath(skillTarget);
+  return (
+    `<skill name="${clean}" path="${logicalSkillPath}">\n` +
+    `[Execution Context] skill_dir=${path.dirname(logicalSkillPath)}\n\n` +
+    `${body}\n` +
+    "</skill>"
+  );
+}
+
+/**
+ * List skill descriptions via an injected remote `FileBackend` (zero host `fs.*` calls).
+ */
+export async function loadSkillDescriptionsAsync(
+  explicitSkillsDir?: string | null,
+): Promise<{ skillsDir: string; descriptions: string }> {
+  const env = getRuntimeEnv();
+  if (isLocalFileBackend(env.fileBackend)) {
+    const loader = explicitSkillsDir ? new SkillLoader(explicitSkillsDir) : getDefaultSkillLoader();
+    return { skillsDir: loader.skillsDir, descriptions: loader.getDescriptions() };
+  }
+  const effectiveEnv = explicitSkillsDir ? env.withOverrides({ skillsDir: explicitSkillsDir }) : env;
+  const skillsDir = effectiveEnv.requireSkillsDir();
+  const backend = effectiveEnv.effectiveFileBackend;
+  const rootTarget: ResolvedFileTarget = { rootKind: "skills", rootPath: skillsDir, relPath: "" };
+  let entries: Awaited<ReturnType<typeof backend.readdir>>;
+  try {
+    entries = await backend.readdir(rootTarget);
+  } catch {
+    return { skillsDir, descriptions: "(no skills available)" };
+  }
+  const dirs = entries
+    .filter((e) => e.isDirectory && !e.isSymbolicLink && !e.name.startsWith("."))
+    .map((e) => e.name)
+    .sort();
+  const lines: string[] = [];
+  const maxSkillBytes = 2 * 1024 * 1024;
+  for (const name of dirs) {
+    const skillTarget: ResolvedFileTarget = {
+      rootKind: "skills",
+      rootPath: skillsDir,
+      relPath: `${name}/SKILL.md`,
+    };
+    try {
+      const st = await backend.lstat(skillTarget);
+      if (!st || !st.isFile || st.isSymbolicLink) continue;
+      const bytes = await backend.readBytes(skillTarget, { maxBytes: maxSkillBytes + 1 });
+      if (bytes.length > maxSkillBytes) continue;
+      const { meta } = parseFrontmatter(Buffer.from(bytes).toString("utf8"));
+      const desc = typeof meta.description === "string" ? meta.description : "No description";
+      lines.push(`- ${name}: ${desc}`);
+    } catch {
+      continue;
+    }
+  }
+  if (lines.length === 0) return { skillsDir, descriptions: "(no skills available)" };
+  return { skillsDir, descriptions: `Available skills:\n${lines.join("\n")}` };
+}
+
+export const runLoadSkill: ToolHandler = async (args) => {
   try {
     const name = String(args.name ?? "").trim();
     if (!name) return "Error: name is required";
@@ -181,6 +285,10 @@ export const runLoadSkill: ToolHandler = (args) => {
       return `Error: Skill '${name}' is not allowed in this session.`;
     }
     const ctxSkillsDir = getToolRuntimeContext()?.config?.skillsDir;
+    const env = getRuntimeEnv();
+    if (!isLocalFileBackend(env.fileBackend)) {
+      return await loadSkillFromRemoteBackend(name, ctxSkillsDir);
+    }
     const loader = ctxSkillsDir ? new SkillLoader(ctxSkillsDir) : getDefaultSkillLoader();
     return loader.getContent(name);
   } catch (err) {
@@ -189,8 +297,8 @@ export const runLoadSkill: ToolHandler = (args) => {
 };
 
 export function registerSkillTools(registry: ToolRegistry, skillsDir?: string | null): ToolRegistry {
-  const loader = skillsDir ? new SkillLoader(skillsDir) : null;
-  registry.register(LOAD_SKILL_DEFINITION, (args) => {
+  let cachedLocalLoader: SkillLoader | null = null;
+  registry.register(LOAD_SKILL_DEFINITION, async (args) => {
     try {
       const name = String(args.name ?? "").trim();
       if (!name) return "Error: name is required";
@@ -198,7 +306,15 @@ export function registerSkillTools(registry: ToolRegistry, skillsDir?: string | 
       if (allowedSkills !== null && !allowedSkills.has(name)) {
         return `Error: Skill '${name}' is not allowed in this session.`;
       }
-      return (loader ?? getDefaultSkillLoader()).getContent(name);
+      const env = getRuntimeEnv();
+      if (!isLocalFileBackend(env.fileBackend)) {
+        return await loadSkillFromRemoteBackend(name, skillsDir);
+      }
+      if (skillsDir) {
+        cachedLocalLoader ??= new SkillLoader(skillsDir);
+        return cachedLocalLoader.getContent(name);
+      }
+      return getDefaultSkillLoader().getContent(name);
     } catch (err) {
       return `Error: ${err instanceof Error ? err.message : String(err)}`;
     }

@@ -466,7 +466,7 @@ describe("LLM streaming, Anthropic thinking, workflow DAG, tools & contrib regre
       fs.symlinkSync(".", path.join(sub, "loop")); // cyclic symlink!
 
       const env = new RuntimeEnv({ workspaceDir: tmp });
-      const globOut = String(runWithRuntimeEnv(env, () => runGlob({ pattern: "**/*.ts" })));
+      const globOut = String(await runWithRuntimeEnv(env, () => runGlob({ pattern: "**/*.ts" })));
       // Finds BOTH real sub/a.ts AND symlinked link_a.ts without hanging on cyclic `loop -> .`
       const aMatches = globOut.split("\n").filter((l: string) => l.trim().endsWith("a.ts"));
       expect(aMatches.length).toBeGreaterThanOrEqual(2);

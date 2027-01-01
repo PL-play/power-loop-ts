@@ -4,6 +4,7 @@ import { type BlackboardLike, BOARD_TOOL_DEFINITION, runBoard } from "./blackboa
 import type { CommandRules } from "./command_rules.js";
 import { DEFAULT_TOOL_DEFINITIONS, getToolDefinitions, type ToolPresetName } from "./default_manifest.js";
 import { mergeBoundRuntimeEnv, RuntimeEnv, runWithRuntimeEnv, type ShellBackend } from "./env.js";
+import type { FileBackend } from "./file_backend.js";
 import { runApplyPatch, runEdit, runGlob, runGrep, runRead, runWrite } from "./filesystem.js";
 import { runCurrentTime, runViewImage } from "./image_recall.js";
 import { runNote } from "./notes.js";
@@ -41,6 +42,7 @@ export interface CreateDefaultToolRegistryOptions {
   readOnlyRoots?: readonly string[];
   skillsDir?: string | null;
   shellBackend?: ShellBackend | null;
+  fileBackend?: FileBackend | null;
   commandRules?: CommandRules | null;
   blockedCommandCategories?: Iterable<string>;
   backgroundTimeoutS?: number;
@@ -80,6 +82,7 @@ export function createDefaultToolRegistry(options: CreateDefaultToolRegistryOpti
     options.readOnlyRoots !== undefined ||
     options.skillsDir !== undefined ||
     options.shellBackend !== undefined ||
+    options.fileBackend !== undefined ||
     options.commandRules !== undefined ||
     options.blockedCommandCategories !== undefined ||
     options.backgroundTimeoutS !== undefined ||
@@ -93,6 +96,7 @@ export function createDefaultToolRegistry(options: CreateDefaultToolRegistryOpti
         readOnlyRoots: options.readOnlyRoots,
         skillsDir: options.skillsDir ?? null,
         shellBackend: options.shellBackend ?? null,
+        fileBackend: options.fileBackend ?? null,
         commandRules: options.commandRules ?? null,
         blockedCommandCategories: options.blockedCommandCategories,
         backgroundTimeoutS: options.backgroundTimeoutS,

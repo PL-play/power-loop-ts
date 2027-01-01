@@ -14,6 +14,12 @@ export interface ExecutionEnvironment {
   config?: AgentLoopConfig;
   hooks?: AgentHooks;
   bus?: AgentEventBus;
+  /**
+   * Optional pre-finalization hook invoked strictly BEFORE `port.final()` commits the turn
+   * (and before `aclose()`). Used for durable workspace flush / dehydrate so a flush failure
+   * prevents committing a turn as `completed` and surfaces explicitly.
+   */
+  onBeforeFinal?: () => Promise<void>;
   aclose?: () => Promise<void>;
 }
 

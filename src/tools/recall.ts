@@ -8,6 +8,7 @@ import { getToolRuntimeContext, type ToolDefinition } from "../core/tools.js";
 import { asInt, asNullableInt } from "../store/db.js";
 import type { SessionStore, StoredMessage } from "../store/session_store.js";
 import { canonicalizePath, getRuntimeEnv, RuntimeEnvError, safePath } from "./env.js";
+import { isLocalFileBackend, isSubpath, targetToLogicalPath } from "./file_backend.js";
 import { currentModelSeesImages, getImageQueueKey, queueImageForNextRound } from "./image_recall.js";
 
 export const TOOL_CONTEXT_STATE_KEY = "tool_context.v1";
@@ -463,11 +464,11 @@ export async function recallGroup(
   return recallOriginal(store, sid, sendIndex, row, charOffset, charLimit);
 }
 
-function renderRecallRow(
+async function renderRecallRow(
   hit: StoredMessage,
   sourceCall: [number, Record<string, unknown>] | null,
   options: { cap: number; head: string; sessionId: string | null },
-): string {
+): Promise<string> {
   const blocks: string[] = [];
   if (hit.role === "tool") {
     if (!sourceCall) {
@@ -506,7 +507,18 @@ function renderRecallRow(
       let queued = 0;
       for (const img of images) {
         let validatedPath: string | null = null;
-        if (env.workspaceDir) {
+        if (!isLocalFileBackend(env.fileBackend)) {
+          try {
+            const backend = env.effectiveFileBackend;
+            const target = backend.resolveTarget(img.path, env, "read");
+            const st = await backend.stat(target);
+            if (st?.isFile) {
+              validatedPath = targetToLogicalPath(target);
+            }
+          } catch {
+            validatedPath = null;
+          }
+        } else if (env.workspaceDir) {
           try {
             validatedPath = safePath(img.path, "r", env);
           } catch {
@@ -520,10 +532,7 @@ function renderRecallRow(
               ...env.readOnlyRoots,
               ...(env.homeDir ? env.homeRwAllowlist : []),
             ];
-            const inAllowed = allowedRoots.some((root) => {
-              const rel = path.relative(root, canon);
-              return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-            });
+            const inAllowed = allowedRoots.some((root) => isSubpath(canon, root));
             if (inAllowed && fs.statSync(canon).isFile()) {
               validatedPath = canon;
             }
@@ -678,6 +687,44 @@ export async function recall(
     }
     try {
       const env = getRuntimeEnv();
+      if (!isLocalFileBackend(env.fileBackend)) {
+        const backend = env.effectiveFileBackend;
+        const target = backend.resolveTarget(outRaw, env, "write");
+        const existing = await backend.lstat(target);
+        if (existing) {
+          return JSON.stringify({ status: "error", error: `output_file already exists: ${outRaw}` });
+        }
+        const chunks: string[] = [];
+        let exportedCount = 0;
+        let nextAfter = afterCoordinate;
+        while (true) {
+          const batch = await store.historyRecords(targetSid, {
+            source,
+            sendIndex,
+            ids: options.ids ?? null,
+            idsRange,
+            id: options.id ?? null,
+            seq: options.seq ?? null,
+            afterCoordinate: nextAfter,
+            limit: 500,
+          });
+          if (batch.length === 0) break;
+          chunks.push(`${batch.map((r) => JSON.stringify(normalizeRow(r))).join("\n")}\n`);
+          exportedCount += batch.length;
+          nextAfter = asInt(batch[batch.length - 1]![coordKey]);
+          if (batch.length < 500) break;
+        }
+        await backend.writeBytes(target, Buffer.from(chunks.join(""), "utf8"), {
+          mode: 0o600,
+          mkdirp: true,
+        });
+        return JSON.stringify({
+          status: "exported",
+          source,
+          path: outRaw,
+          records: exportedCount,
+        });
+      }
       const targetPath = safePath(outRaw, "w", env);
       const rawLexical = path.resolve(env.requireWorkspaceDir(), outRaw);
       try {
@@ -895,7 +942,7 @@ export async function runRecallSend(args: {
       return recallOriginal(store, targetSid, target, hit, charOffset, charLimit);
     }
     const src = await originalCall(store, targetSid, target, hit);
-    return renderRecallRow(hit, src, {
+    return await renderRecallRow(hit, src, {
       cap: Math.min(charLimit, RECALL_SEND_ROW_CHARS),
       head: `send #${target} · seq ${want}`,
       sessionId: targetSid,

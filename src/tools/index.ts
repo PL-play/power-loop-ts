@@ -4,6 +4,7 @@ export * from "./command_rules.js";
 export * from "./default_manifest.js";
 export * from "./default_registry.js";
 export * from "./env.js";
+export * from "./file_backend.js";
 export * from "./filesystem.js";
 export * from "./image_recall.js";
 export * from "./notes.js";

@@ -47,6 +47,7 @@ import {
   Runtime,
   RuntimeEnv,
   RuntimeInputStore,
+  runEdit,
   runGlob,
   runGrep,
   runRead,
@@ -226,7 +227,7 @@ describe("Phase 0 — Security, LLM v2.0.6, Runtime Isolation & Rev.4 Regression
       expect(performance.now() - tFifo).toBeLessThan(500);
 
       const fifoEnv = new RuntimeEnv({ workspaceDir: tmp });
-      const viewRes = String(runWithRuntimeEnv(fifoEnv, () => runViewImage({ path: "trap.png" })));
+      const viewRes = String(await runWithRuntimeEnv(fifoEnv, () => runViewImage({ path: "trap.png" })));
       expect(viewRes).toContain("not a regular file");
     }
   });
@@ -370,7 +371,7 @@ describe("Phase 0 — Security, LLM v2.0.6, Runtime Isolation & Rev.4 Regression
     fs.writeFileSync(path.join(tmp, "sub/barfoo.ts"), "no\n", "utf8");
     const env = new RuntimeEnv({ workspaceDir: tmp, readOnlyRoots: [roDir] });
 
-    const globBoundary = String(runWithRuntimeEnv(env, () => runGlob({ pattern: "**/foo.ts" })));
+    const globBoundary = String(await runWithRuntimeEnv(env, () => runGlob({ pattern: "**/foo.ts" })));
     expect(globBoundary).toContain("foo.ts");
     expect(globBoundary).toContain("sub/foo.ts");
     expect(globBoundary).not.toContain("barfoo.ts");
@@ -378,14 +379,18 @@ describe("Phase 0 — Security, LLM v2.0.6, Runtime Isolation & Rev.4 Regression
     // ReDoS glob (brace blowup & 8-star backtracking) and fallback grepWithTs (via readOnlyRoots) fail fast
     const t0 = performance.now();
     // Deduplicated `{a,a}x35+b` runs in O(N) via Thompson NFA without hanging, while distinct `{a,b}x10` exceeds max variants
-    const dupBraceGlob = String(runWithRuntimeEnv(env, () => runGlob({ pattern: `${"{a,a}".repeat(35)}b` })));
+    const dupBraceGlob = String(
+      await runWithRuntimeEnv(env, () => runGlob({ pattern: `${"{a,a}".repeat(35)}b` })),
+    );
     expect(dupBraceGlob).toContain("No files matching");
     const blowupBraceGlob = String(
-      runWithRuntimeEnv(env, () => runGlob({ pattern: `${"{a,b}".repeat(10)}c` })),
+      await runWithRuntimeEnv(env, () => runGlob({ pattern: `${"{a,b}".repeat(10)}c` })),
     );
     expect(blowupBraceGlob).toContain("Error:");
     // Thompson NFA finishes 8-star pattern on 61-char filename in < 10ms (no V8 backtracking hang!)
-    const eightStarGlob = String(runWithRuntimeEnv(env, () => runGlob({ pattern: "*a*a*a*a*a*a*a*b" })));
+    const eightStarGlob = String(
+      await runWithRuntimeEnv(env, () => runGlob({ pattern: "*a*a*a*a*a*a*a*b" })),
+    );
     expect(eightStarGlob).toContain("No files matching");
     // Exercise pure-TS fallback grepWithTs directly via readOnlyRoots (matches dt-agent container without rg!)
     for (const evilRe of [
@@ -403,19 +408,31 @@ describe("Phase 0 — Security, LLM v2.0.6, Runtime Isolation & Rev.4 Regression
     }
     expect(performance.now() - t0).toBeLessThan(1000);
 
-    // fileReadState isolated per sessionId
-    runWithRuntimeEnv(env, () => {
-      runWithToolRuntimeContext(
+    // fileReadState isolated per sessionId (non-blocking overwrite/edit + per-session stale notice)
+    await runWithRuntimeEnv(env, async () => {
+      await runWithToolRuntimeContext(
         { sessionId: "sess_A", store: null, sendIndex: 1, assistantSeq: 1, toolCallId: "tc_a" },
-        () => {
-          expect(String(runRead({ path: "sample.txt" }))).toContain("aaaa");
+        async () => {
+          expect(String(await runWrite({ path: "sample.txt", content: "aaaa\nbbbb\n" }))).toContain(
+            "(overwritten",
+          );
+          expect(String(await runRead({ path: "sample.txt" }))).toContain("aaaa");
         },
       );
-      runWithToolRuntimeContext(
+      await runWithToolRuntimeContext(
         { sessionId: "sess_B", store: null, sendIndex: 1, assistantSeq: 1, toolCallId: "tc_b" },
-        () => {
-          const writeErr = String(runWrite({ path: "sample.txt", content: "overwrite" }));
-          expect(writeErr).toContain("has not been read yet");
+        async () => {
+          const editB = String(await runEdit({ path: "sample.txt", old_text: "aaaa", new_text: "AAAA" }));
+          expect(editB).toContain("Edited sample.txt");
+          expect(editB).not.toContain("被改动过");
+        },
+      );
+      await runWithToolRuntimeContext(
+        { sessionId: "sess_A", store: null, sendIndex: 2, assistantSeq: 1, toolCallId: "tc_a2" },
+        async () => {
+          const editA = String(await runEdit({ path: "sample.txt", old_text: "bbbb", new_text: "BBBB" }));
+          expect(editA).toContain("Edited sample.txt");
+          expect(editA).toContain("被改动过");
         },
       );
     });

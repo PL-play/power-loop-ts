@@ -4,6 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { PowerLoopError } from "../canonical/errors.js";
 import type { CommandRules } from "./command_rules.js";
+import {
+  DEFAULT_FILE_BACKEND,
+  type FileBackend,
+  isLocalFileBackend,
+  isSubpath,
+  lexicalCanonicalizePath,
+  targetToLogicalPath,
+} from "./file_backend.js";
 
 export class RuntimeEnvError extends PowerLoopError {
   readonly code = "runtime.env_error";
@@ -27,6 +35,7 @@ export interface RuntimeEnvInit {
   homeDir?: string | null;
   skillsDir?: string | null;
   shellBackend?: ShellBackend | null;
+  fileBackend?: FileBackend | null;
   blackboard?: unknown | null;
   blackboardId?: string | null;
   blockedCommandCategories?: Iterable<string>;
@@ -100,14 +109,7 @@ export function canonicalizePath(targetPath: string): string {
 }
 
 function isRelativeTo(child: string, parent: string): boolean {
-  const rel = path.relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-}
-
-function resolveOptionalPath(explicit: string | null | undefined, envKey: string): string | null {
-  const raw = explicit !== undefined && explicit !== null ? explicit : (process.env[envKey] ?? "").trim();
-  if (!raw?.trim()) return null;
-  return canonicalizePath(raw.trim());
+  return isSubpath(child, parent);
 }
 
 export class RuntimeEnv {
@@ -117,6 +119,7 @@ export class RuntimeEnv {
   readonly rawHomeDir: string | null;
   readonly skillsDir: string | null;
   readonly shellBackend: ShellBackend | null;
+  readonly fileBackend: FileBackend | null;
   readonly blackboard: unknown | null;
   readonly blackboardId: string | null;
   readonly blockedCommandCategories: ReadonlySet<string>;
@@ -126,18 +129,24 @@ export class RuntimeEnv {
   readonly hasExplicitBackgroundTimeout: boolean;
 
   constructor(init: RuntimeEnvInit = {}) {
-    this.workspaceDir = init.workspaceDir ? canonicalizePath(init.workspaceDir) : null;
+    this.fileBackend = init.fileBackend ?? null;
+    const norm = isLocalFileBackend(this.fileBackend) ? canonicalizePath : lexicalCanonicalizePath;
+    this.workspaceDir = init.workspaceDir ? norm(init.workspaceDir) : null;
     this.rawHomeDir = init.homeDir ? path.resolve(expandHome(init.homeDir)) : null;
-    this.homeDir = init.homeDir ? canonicalizePath(init.homeDir) : null;
-    this.skillsDir = init.skillsDir ? canonicalizePath(init.skillsDir) : null;
+    this.homeDir = init.homeDir ? norm(init.homeDir) : null;
+    this.skillsDir = init.skillsDir ? norm(init.skillsDir) : null;
     this.shellBackend = init.shellBackend ?? null;
     this.blackboard = init.blackboard ?? null;
     this.blackboardId = init.blackboardId ?? null;
     this.blockedCommandCategories = new Set(init.blockedCommandCategories ?? []);
-    this.readOnlyRoots = (init.readOnlyRoots ?? []).map((r) => canonicalizePath(r));
+    this.readOnlyRoots = (init.readOnlyRoots ?? []).map((r) => norm(r));
     this.hasExplicitBackgroundTimeout = init.backgroundTimeoutS !== undefined;
     this.backgroundTimeoutS = init.backgroundTimeoutS ?? 300;
     this.commandRules = init.commandRules ?? null;
+  }
+
+  get effectiveFileBackend(): FileBackend {
+    return this.fileBackend ?? DEFAULT_FILE_BACKEND;
   }
 
   static fromEnv(
@@ -146,6 +155,7 @@ export class RuntimeEnv {
       homeDir?: string | null;
       skillsDir?: string | null;
       shellBackend?: ShellBackend | null;
+      fileBackend?: FileBackend | null;
       blackboard?: unknown | null;
       blackboardId?: string | null;
       blockedCommandCategories?: Iterable<string>;
@@ -158,11 +168,19 @@ export class RuntimeEnv {
       opts.homeDir !== undefined && opts.homeDir !== null
         ? opts.homeDir
         : (process.env.POWER_LOOP_HOME ?? "").trim();
+    const rawWs =
+      opts.workspaceDir !== undefined && opts.workspaceDir !== null
+        ? opts.workspaceDir
+        : (process.env.POWER_LOOP_WORKSPACE ?? "").trim();
+    const rawSkills =
+      opts.skillsDir !== undefined && opts.skillsDir !== null
+        ? opts.skillsDir
+        : (process.env.POWER_LOOP_SKILLS_DIR ?? "").trim();
     return new RuntimeEnv({
       ...opts,
-      workspaceDir: resolveOptionalPath(opts.workspaceDir, "POWER_LOOP_WORKSPACE"),
+      workspaceDir: rawWs?.trim() ? rawWs.trim() : null,
       homeDir: rawHome?.trim() ? rawHome.trim() : null,
-      skillsDir: resolveOptionalPath(opts.skillsDir, "POWER_LOOP_SKILLS_DIR"),
+      skillsDir: rawSkills?.trim() ? rawSkills.trim() : null,
     });
   }
 
@@ -172,6 +190,7 @@ export class RuntimeEnv {
       homeDir: overrides.homeDir !== undefined ? overrides.homeDir : (this.rawHomeDir ?? this.homeDir),
       skillsDir: overrides.skillsDir !== undefined ? overrides.skillsDir : this.skillsDir,
       shellBackend: overrides.shellBackend !== undefined ? overrides.shellBackend : this.shellBackend,
+      fileBackend: overrides.fileBackend !== undefined ? overrides.fileBackend : this.fileBackend,
       blackboard: overrides.blackboard !== undefined ? overrides.blackboard : this.blackboard,
       blackboardId: overrides.blackboardId !== undefined ? overrides.blackboardId : this.blackboardId,
       blockedCommandCategories:
@@ -217,7 +236,8 @@ export class RuntimeEnv {
 
   get homeRwAllowlist(): readonly string[] {
     const home = this.requireHomeDir();
-    const roots = [canonicalizePath(path.join(home, ".cache")), canonicalizePath(path.join(home, "logs"))];
+    const norm = isLocalFileBackend(this.fileBackend) ? canonicalizePath : lexicalCanonicalizePath;
+    const roots = [norm(path.join(home, ".cache")), norm(path.join(home, "logs"))];
     if (this.skillsDir) {
       roots.push(this.skillsDir);
     }
@@ -246,6 +266,7 @@ export function mergeBoundRuntimeEnv(bound: RuntimeEnv): RuntimeEnv {
     homeDir: bound.rawHomeDir ?? bound.homeDir ?? outer.rawHomeDir ?? outer.homeDir,
     skillsDir: bound.skillsDir ?? outer.skillsDir,
     shellBackend: bound.shellBackend ?? outer.shellBackend,
+    fileBackend: bound.fileBackend ?? outer.fileBackend,
     blackboard: bound.blackboard ?? outer.blackboard,
     blackboardId: bound.blackboardId ?? outer.blackboardId,
     blockedCommandCategories:
@@ -260,86 +281,27 @@ export function mergeBoundRuntimeEnv(bound: RuntimeEnv): RuntimeEnv {
   });
 }
 
-function isInHomeRwAllowlist(resolvedPath: string, env: RuntimeEnv): boolean {
-  for (const root of env.homeRwAllowlist) {
-    if (isRelativeTo(resolvedPath, root)) return true;
-  }
-  return false;
-}
-
-function readOnlyRootOf(resolvedPath: string, env: RuntimeEnv): string | null {
-  for (const root of env.readOnlyRoots) {
-    if (isRelativeTo(resolvedPath, root)) return root;
-  }
-  return null;
-}
-
 /**
  * Resolve `p` inside the directories this runtime is authorized to touch.
- * `purpose === "r"` permits reading from `readOnlyRoots`; any write purpose (`"rw"`, `"w"`)
- * rejects paths under `readOnlyRoots`.
+ * `purpose === "r"` permits reading from `readOnlyRoots` and `skillsDir`; any write purpose (`"rw"`, `"w"`)
+ * rejects paths under `readOnlyRoots` or non-workspace `skillsDir`.
  */
 export function safePath(p: string, purpose: "r" | "rw" | "w" = "rw", env?: RuntimeEnv): string {
   const runtimeEnv = env ?? getRuntimeEnv();
-  const workspaceDir = canonicalizePath(runtimeEnv.requireWorkspaceDir());
-  const homeDir = runtimeEnv.homeDir ? canonicalizePath(runtimeEnv.homeDir) : null;
-
-  const rawInput = (p ?? "").trim();
-  if (!rawInput) {
-    throw new Error("Path is required");
-  }
-
-  let candidate: string;
-  if (rawInput.startsWith("@workspace/")) {
-    candidate = canonicalizePath(path.join(workspaceDir, rawInput.slice("@workspace/".length)));
-  } else if (rawInput === "@workspace") {
-    candidate = workspaceDir;
-  } else if (rawInput.startsWith("@home/")) {
-    const h = canonicalizePath(runtimeEnv.requireHomeDir());
-    candidate = canonicalizePath(path.join(h, rawInput.slice("@home/".length)));
-  } else if (rawInput === "@home") {
-    candidate = canonicalizePath(runtimeEnv.requireHomeDir());
-  } else {
-    const expanded = expandHome(rawInput);
-    candidate = path.isAbsolute(expanded)
-      ? canonicalizePath(expanded)
-      : canonicalizePath(path.join(workspaceDir, expanded));
-  }
-
-  const roRoot = readOnlyRootOf(candidate, runtimeEnv);
-  if (roRoot !== null) {
-    if (purpose === "r") return candidate;
-    throw new Error(
-      `${p} is under a read-only directory (${roRoot}): it can be read, not written. ` +
-        "Write your own files in the workspace instead.",
-    );
-  }
-
-  if (isRelativeTo(candidate, workspaceDir)) {
-    return candidate;
-  }
-
-  if (homeDir !== null && isRelativeTo(candidate, homeDir)) {
-    if (isInHomeRwAllowlist(candidate, runtimeEnv)) {
-      return candidate;
-    }
-    throw new Error(
-      `Access to POWER_LOOP_HOME is restricted. Workspace is at ${workspaceDir}, ` +
-        `home is at ${runtimeEnv.homeDir}. Use relative paths, @workspace/<path>, ` +
-        "or an allowlisted @home/.cache, @home/logs, or skills path.",
-    );
-  }
-
-  throw new Error(
-    `Path escapes allowed directories: ${p}. Workspace: ${workspaceDir}. Use relative paths or @workspace/<path>.`,
+  const target = runtimeEnv.effectiveFileBackend.resolveTarget(
+    p,
+    runtimeEnv,
+    purpose === "r" ? "read" : "write",
   );
+  return targetToLogicalPath(target);
 }
 
 export function displayPath(resolvedPath: string, env?: RuntimeEnv): string {
   const runtimeEnv = env ?? getRuntimeEnv();
-  const resolved = canonicalizePath(resolvedPath);
-  const ws = runtimeEnv.workspaceDir ? canonicalizePath(runtimeEnv.workspaceDir) : null;
-  const home = runtimeEnv.homeDir ? canonicalizePath(runtimeEnv.homeDir) : null;
+  const norm = isLocalFileBackend(runtimeEnv.fileBackend) ? canonicalizePath : lexicalCanonicalizePath;
+  const resolved = norm(resolvedPath);
+  const ws = runtimeEnv.workspaceDir ? norm(runtimeEnv.workspaceDir) : null;
+  const home = runtimeEnv.homeDir ? norm(runtimeEnv.homeDir) : null;
   if (ws !== null && isRelativeTo(resolved, ws)) {
     const rel = path.relative(ws, resolved);
     return rel === "" ? "." : rel.split(path.sep).join("/");

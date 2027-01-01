@@ -627,6 +627,17 @@ export class RuntimeWorker {
   private async runBackgroundBatch(batch: ClaimedBatch, controller: AbortController): Promise<void> {
     const sid = batch.target.session_id;
     let env: ExecutionEnvironment | null = null;
+    let beforeFinalRan = false;
+    const isLeaseLost = (): boolean =>
+      controller.signal.aborted && controller.signal.reason instanceof SessionLeaseLost;
+    const runBeforeFinalOnce = async (): Promise<void> => {
+      if (beforeFinalRan || !env?.onBeforeFinal) return;
+      if (isLeaseLost()) {
+        throw controller.signal.reason;
+      }
+      beforeFinalRan = true;
+      await env.onBeforeFinal();
+    };
     try {
       const actor = createTrustedActor(batch.tenantId, batch.principalId, sid);
       env = await this.runtime.factory.build(batch.descriptor, {
@@ -637,6 +648,7 @@ export class RuntimeWorker {
         runtime: this.runtime,
       });
       const result = await executeBackgroundSession(this.runtime, batch, env, controller.signal);
+      await runBeforeFinalOnce();
       const finalBatch = await this.port.final(batch, {
         status: result.status,
         finalText: result.finalText,
@@ -659,8 +671,17 @@ export class RuntimeWorker {
         await this.runtime.wakeTransport.publishWake(sid, { reason: "next_queued" });
       }
     } catch (err) {
-      if (err instanceof SessionLeaseLost) return;
-      const errMsg = err instanceof Error ? err.message : String(err);
+      if (err instanceof SessionLeaseLost || isLeaseLost()) return;
+      let errMsg = err instanceof Error ? err.message : String(err);
+      if (!beforeFinalRan && env?.onBeforeFinal) {
+        try {
+          await runBeforeFinalOnce();
+        } catch (bfErr) {
+          if (bfErr instanceof SessionLeaseLost) return;
+          const bfMsg = bfErr instanceof Error ? bfErr.message : String(bfErr);
+          errMsg = `${errMsg}; onBeforeFinal failed: ${bfMsg}`;
+        }
+      }
       this.lastError = errMsg;
       try {
         const fb = await this.port.final(batch, {
@@ -696,6 +717,17 @@ export class RuntimeWorker {
   private async runBatch(batch: ClaimedBatch, controller: AbortController): Promise<void> {
     const sid = batch.target.session_id;
     let env: ExecutionEnvironment | null = null;
+    let beforeFinalRan = false;
+    const isLeaseLost = (): boolean =>
+      controller.signal.aborted && controller.signal.reason instanceof SessionLeaseLost;
+    const runBeforeFinalOnce = async (): Promise<void> => {
+      if (beforeFinalRan || !env?.onBeforeFinal) return;
+      if (isLeaseLost()) {
+        throw controller.signal.reason;
+      }
+      beforeFinalRan = true;
+      await env.onBeforeFinal();
+    };
     const toolEmitPromises: Promise<number>[] = [];
     const messagedTargets = new Set<string>();
     let unsubToolEvt = null as (() => void) | null;
@@ -928,6 +960,7 @@ export class RuntimeWorker {
         signal: controller.signal,
         deliverToParent: true,
         messagedTargets,
+        onBeforeFinal: runBeforeFinalOnce,
       });
 
       // Close tool listener BEFORE awaiting promises, removing active entry, or waking next queued turn (D290-P1-5).
@@ -997,10 +1030,21 @@ export class RuntimeWorker {
       }
     } catch (err) {
       closeToolListener();
-      if (err instanceof SessionLeaseLost) {
+      if (err instanceof SessionLeaseLost || isLeaseLost()) {
         return;
       }
-      const errMsg = err instanceof Error ? err.message : String(err);
+      let errMsg = err instanceof Error ? err.message : String(err);
+      if (!beforeFinalRan && env?.onBeforeFinal) {
+        try {
+          await runBeforeFinalOnce();
+        } catch (bfErr) {
+          if (bfErr instanceof SessionLeaseLost) {
+            return;
+          }
+          const bfMsg = bfErr instanceof Error ? bfErr.message : String(bfErr);
+          errMsg = `${errMsg}; onBeforeFinal failed: ${bfMsg}`;
+        }
+      }
       this.lastError = errMsg;
       try {
         const fb = await this.port.final(batch, {

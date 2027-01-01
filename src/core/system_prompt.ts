@@ -1,4 +1,6 @@
-import { SkillLoader } from "../tools/skills.js";
+import { getRuntimeEnv } from "../tools/env.js";
+import { isLocalFileBackend } from "../tools/file_backend.js";
+import { loadSkillDescriptionsAsync, SkillLoader } from "../tools/skills.js";
 import type { ToolDefinition, ToolRegistry } from "./tools.js";
 
 export interface SystemPromptContext {
@@ -280,14 +282,44 @@ export const DEFAULT_EXPLORE_SUBAGENT_SYSTEM_PROMPT = new SystemPromptBuilder({ 
 
 export function buildSkillSection(
   skillsDir: string | null | undefined,
-  options: { toolRegistry?: ToolRegistry | null } = {},
+  options: { toolRegistry?: ToolRegistry | null; skillDescriptions?: string | null } = {},
 ): string {
+  if (options.skillDescriptions && options.skillDescriptions.trim()) {
+    const rendered = sectionSkills({
+      skillsDir: skillsDir ?? undefined,
+      skillDescriptions: options.skillDescriptions,
+      toolDefinitions: options.toolRegistry ?? undefined,
+    });
+    return rendered ?? "";
+  }
   if (!skillsDir) return "";
+  if (!isLocalFileBackend(getRuntimeEnv().fileBackend)) {
+    return "";
+  }
   try {
     const loader = new SkillLoader(skillsDir);
     const rendered = sectionSkills({
       skillsDir: loader.skillsDir,
       skillDescriptions: loader.getDescriptions(),
+      toolDefinitions: options.toolRegistry ?? undefined,
+    });
+    return rendered ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export async function buildSkillSectionAsync(
+  skillsDir: string | null | undefined,
+  options: { toolRegistry?: ToolRegistry | null } = {},
+): Promise<string> {
+  if (!skillsDir) return "";
+  try {
+    const { skillsDir: resolvedDir, descriptions } = await loadSkillDescriptionsAsync(skillsDir);
+    if (!descriptions || descriptions === "(no skills available)") return "";
+    const rendered = sectionSkills({
+      skillsDir: resolvedDir,
+      skillDescriptions: descriptions,
       toolDefinitions: options.toolRegistry ?? undefined,
     });
     return rendered ?? "";
@@ -302,6 +334,7 @@ export function resolveRuntimeSystemPrompt(options: {
   toolCatalogHeader?: string;
   toolRegistry?: ToolRegistry | null;
   skillsDir?: string | null;
+  skillDescriptions?: string | null;
 }): string {
   const hasBase = Boolean(options.base?.trim());
   const defaultPrompt =
@@ -315,7 +348,10 @@ export function resolveRuntimeSystemPrompt(options: {
       out = `${out}\n\n${catalog}`;
     }
   }
-  const skillSection = buildSkillSection(options.skillsDir, { toolRegistry: options.toolRegistry });
+  const skillSection = buildSkillSection(options.skillsDir, {
+    toolRegistry: options.toolRegistry,
+    skillDescriptions: options.skillDescriptions,
+  });
   if (skillSection) {
     out = `${out}\n\n${skillSection}`;
   }

@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { getToolRuntimeContext, type ToolDefinition, type ToolHandler } from "../core/tools.js";
 import { createAttachmentRef } from "../llm/multimodal.js";
 import type { LLMMessage } from "../llm/types.js";
-import { displayPath, safePath } from "./env.js";
+import { displayPath, getRuntimeEnv } from "./env.js";
+import { targetToLogicalPath } from "./file_backend.js";
 
 export const MAX_PENDING_PER_SESSION = 8;
 const MAX_PENDING_SESSIONS = 1024;
@@ -145,8 +145,7 @@ export function discardQueuedImages(sessionId: string | null | undefined): void 
 
 export const CURRENT_TIME_DEFINITION: ToolDefinition = {
   name: "current_time",
-  description:
-    "Current local date and time (with weekday). Use before scheduling wake-ups or reasoning about deadlines.",
+  description: "Return the current local date, time, weekday, and UTC timestamp.",
   inputSchema: { type: "object", properties: {} },
 };
 
@@ -165,10 +164,8 @@ export const runCurrentTime: ToolHandler = () => {
 export const VIEW_IMAGE_DEFINITION: ToolDefinition = {
   name: "view_image",
   description:
-    "Put ONE image file from the workspace in front of you so you can look at it yourself " +
-    "(png / jpg / webp / gif / bmp). It arrives with your next round — then answer from what " +
-    "you actually see. If the current model cannot see images, the tool says so instead of " +
-    "pretending; do not describe a picture you were not shown.",
+    "Attach one workspace image file (png / jpg / webp / gif / bmp) to the next model turn for visual inspection. " +
+    "Returns an error if the current model does not support image input.",
   inputSchema: {
     type: "object",
     properties: {
@@ -183,15 +180,18 @@ export const VIEW_IMAGE_DEFINITION: ToolDefinition = {
   requiredParams: ["path"],
 };
 
-export const runViewImage: ToolHandler = (args) => {
+export const runViewImage: ToolHandler = async (args) => {
   try {
     const rawPath = String(args.path ?? "").trim();
     if (!rawPath) return "Error: path is required";
-    const fp = safePath(rawPath, "r");
-    if (!fs.existsSync(fp)) return `Error: image file not found: ${displayPath(fp)}`;
-    const st = fs.statSync(fp);
-    if (st.isDirectory()) return `Error: path is a directory: ${displayPath(fp)}`;
-    if (!st.isFile()) return `Error: path is not a regular file: ${displayPath(fp)}`;
+    const env = getRuntimeEnv();
+    const backend = env.effectiveFileBackend;
+    const target = backend.resolveTarget(rawPath, env, "read");
+    const fp = targetToLogicalPath(target);
+    const st = await backend.stat(target);
+    if (!st) return `Error: image file not found: ${displayPath(fp, env)}`;
+    if (st.isDirectory) return `Error: path is a directory: ${displayPath(fp, env)}`;
+    if (!st.isFile) return `Error: path is not a regular file: ${displayPath(fp, env)}`;
     const ext = path.extname(fp).toLowerCase();
     if (!IMAGE_EXTENSIONS.has(ext)) {
       return `Error: unsupported image type '${ext}' (supported: png, jpg, jpeg, webp, gif, bmp)`;
@@ -199,7 +199,7 @@ export const runViewImage: ToolHandler = (args) => {
 
     if (currentModelSeesImages() === false) {
       return (
-        `Cannot show ${displayPath(fp)}: the current model does not support image input. ` +
+        `Cannot show ${displayPath(fp, env)}: the current model does not support image input. ` +
         "Do not guess or describe the image contents; use a vision-capable tool or ask the user to describe it."
       );
     }
@@ -207,17 +207,17 @@ export const runViewImage: ToolHandler = (args) => {
     const toolCtx = getToolRuntimeContext();
     const sid = getImageQueueKey() ?? toolCtx?.sessionId;
     if (!sid) {
-      return `Error: could not queue image ${displayPath(fp)} (no active agent session or run context).`;
+      return `Error: could not queue image ${displayPath(fp, env)} (no active agent session or run context).`;
     }
     const question = typeof args.question === "string" && args.question.trim() ? args.question.trim() : "";
     const note = question
-      ? `[view_image: ${displayPath(fp)}] ${question}`
-      : `[view_image: ${displayPath(fp)}]`;
-    const queued = queueImageForNextRound(sid, { path: fp, note, ref: displayPath(fp), durable: true });
+      ? `[view_image: ${displayPath(fp, env)}] ${question}`
+      : `[view_image: ${displayPath(fp, env)}]`;
+    const queued = queueImageForNextRound(sid, { path: fp, note, ref: displayPath(fp, env), durable: true });
     if (!queued) {
-      return `Error: could not queue image ${displayPath(fp)} (pending image queue is full or vision is disabled).`;
+      return `Error: could not queue image ${displayPath(fp, env)} (pending image queue is full or vision is disabled).`;
     }
-    return `Image queued for your next round: ${displayPath(fp)}. Inspect it when it arrives.`;
+    return `Image queued for your next round: ${displayPath(fp, env)}. Inspect it when it arrives.`;
   } catch (err) {
     return `Error: ${err instanceof Error ? err.message : String(err)}`;
   }

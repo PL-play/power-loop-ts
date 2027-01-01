@@ -3,7 +3,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { getToolRuntimeContext, type ToolDefinition, type ToolHandler } from "../core/tools.js";
-import { canonicalizePath, displayPath, getRuntimeEnv, safePath } from "./env.js";
+import { canonicalizePath, displayPath, getRuntimeEnv, type RuntimeEnv } from "./env.js";
+import {
+  type FileBackend,
+  isLocalFileBackend,
+  lexicalCanonicalizePath,
+  type ResolvedFileTarget,
+  targetToLogicalPath,
+} from "./file_backend.js";
 import { truncateChars } from "./shell.js";
 
 const execFileAsync = promisify(execFile);
@@ -17,7 +24,6 @@ const MAX_GLOB_ENTRIES = 50_000;
 const MAX_GREP_FILES = 10_000;
 const MAX_FALLBACK_REGEX_LEN = 500;
 const MAX_FILE_READ_STATE = 4096;
-const READ_GUARD_EXCERPT = 1200;
 
 export const COMMON_SKIP_DIRS: ReadonlySet<string> = new Set([
   ".git",
@@ -47,20 +53,30 @@ export function clearFileReadState(): void {
   fileReadState.clear();
 }
 
-function fileStamp(fp: string): FileStamp {
-  const st = fs.statSync(fp, { bigint: true });
-  return { mtimeNs: st.mtimeNs, size: st.size };
+async function fileStamp(target: ResolvedFileTarget, backend: FileBackend): Promise<FileStamp | null> {
+  const st = await backend.stat(target);
+  if (!st) return null;
+  const mtimeNs = st.mtimeNs ?? BigInt(Math.trunc(st.mtimeMs)) * 1_000_000n;
+  return { mtimeNs, size: BigInt(st.size) };
 }
 
-function readStateKey(fp: string): string {
+function readStateKey(fp: string, env: RuntimeEnv): string {
   const sid = getToolRuntimeContext().sessionId ?? "__global__";
-  return `${sid}\0${canonicalizePath(fp)}`;
+  const norm = isLocalFileBackend(env.fileBackend) ? canonicalizePath(fp) : lexicalCanonicalizePath(fp);
+  return `${sid}\0${norm}`;
 }
 
-function rememberRead(fp: string): void {
-  const key = readStateKey(fp);
+async function rememberRead(
+  target: ResolvedFileTarget,
+  fp: string,
+  backend: FileBackend,
+  env: RuntimeEnv,
+): Promise<void> {
+  const stamp = await fileStamp(target, backend);
+  if (!stamp) return;
+  const key = readStateKey(fp, env);
   fileReadState.delete(key);
-  fileReadState.set(key, fileStamp(fp));
+  fileReadState.set(key, stamp);
   while (fileReadState.size > MAX_FILE_READ_STATE) {
     const oldest = fileReadState.keys().next().value;
     if (oldest === undefined) break;
@@ -68,15 +84,18 @@ function rememberRead(fp: string): void {
   }
 }
 
-function readStateKind(fp: string): "unread" | "stale" | null {
-  const key = readStateKey(fp);
+async function readStateKind(
+  target: ResolvedFileTarget,
+  fp: string,
+  backend: FileBackend,
+  env: RuntimeEnv,
+): Promise<"unread" | "stale" | null> {
+  const key = readStateKey(fp, env);
   const prev = fileReadState.get(key);
   if (!prev) return "unread";
-  if (fs.existsSync(fp)) {
-    const cur = fileStamp(fp);
-    if (cur.mtimeNs !== prev.mtimeNs || cur.size !== prev.size) {
-      return "stale";
-    }
+  const cur = await fileStamp(target, backend);
+  if (cur && (cur.mtimeNs !== prev.mtimeNs || cur.size !== prev.size)) {
+    return "stale";
   }
   return null;
 }
@@ -114,81 +133,34 @@ function looksBinary(data: Buffer): boolean {
   return text.length > 0 && bad / text.length > 0.15;
 }
 
-function readTextFile(fp: string, maxBytes = TEXT_FILE_MAX_BYTES): string {
-  if (!fs.existsSync(fp)) throw new Error(`File not found: ${displayPath(fp)}`);
-  const st = fs.statSync(fp);
-  if (st.isDirectory()) throw new Error(`Is a directory: ${displayPath(fp)}`);
-  if (!st.isFile()) {
-    throw new Error(`Refusing to read non-regular file as text: ${displayPath(fp)}`);
+async function readTextFile(
+  target: ResolvedFileTarget,
+  fp: string,
+  backend: FileBackend,
+  env: RuntimeEnv,
+  maxBytes = TEXT_FILE_MAX_BYTES,
+): Promise<string> {
+  const st = await backend.stat(target);
+  if (!st) throw new Error(`File not found: ${displayPath(fp, env)}`);
+  if (st.isDirectory) throw new Error(`Is a directory: ${displayPath(fp, env)}`);
+  if (!st.isFile) {
+    throw new Error(`Refusing to read non-regular file as text: ${displayPath(fp, env)}`);
   }
   if (st.size > maxBytes) {
     throw new Error(
-      `File is too large to read as text (${st.size} bytes > ${maxBytes} bytes): ${displayPath(fp)}. ` +
+      `File is too large to read as text (${st.size} bytes > ${maxBytes} bytes): ${displayPath(fp, env)}. ` +
         "Use grep/glob for targeted search.",
     );
   }
-  // Bounded non-blocking read via fd prevents hanging on FIFOs or unbounded reads on special files
-  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
-  const fd = fs.openSync(fp, openFlags);
-  let data: Buffer;
-  try {
-    const fdStat = fs.fstatSync(fd);
-    if (!fdStat.isFile()) {
-      throw new Error(`Refusing to read non-regular file as text: ${displayPath(fp)}`);
-    }
-    const buf = Buffer.allocUnsafe(Math.min(maxBytes + 1, Math.max(fdStat.size, 4096)));
-    const chunks: Buffer[] = [];
-    let total = 0;
-    while (total <= maxBytes) {
-      const n = fs.readSync(fd, buf, 0, Math.min(buf.length, maxBytes + 1 - total), null);
-      if (n === 0) break;
-      chunks.push(Buffer.from(buf.subarray(0, n)));
-      total += n;
-    }
-    if (total > maxBytes) {
-      throw new Error(`File is too large to read as text (>${maxBytes} bytes): ${displayPath(fp)}.`);
-    }
-    data = Buffer.concat(chunks, total);
-  } finally {
-    fs.closeSync(fd);
+  const raw = await backend.readBytes(target, { maxBytes: maxBytes + 1 });
+  if (raw.length > maxBytes) {
+    throw new Error(`File is too large to read as text (>${maxBytes} bytes): ${displayPath(fp, env)}.`);
   }
+  const data = Buffer.from(raw);
   if (looksBinary(data)) {
-    throw new Error(`Refusing to read binary-looking file as text: ${displayPath(fp)}`);
+    throw new Error(`Refusing to read binary-looking file as text: ${displayPath(fp, env)}`);
   }
   return data.toString("utf8");
-}
-
-function guardExcerpt(fp: string, anchor?: string | null): string {
-  try {
-    if (!fs.existsSync(fp)) return "";
-    const text = readTextFile(fp);
-    if (anchor) {
-      const idx = text.indexOf(anchor);
-      if (idx >= 0) {
-        const lo = Math.max(0, idx - Math.floor(READ_GUARD_EXCERPT / 3));
-        const hi = Math.min(text.length, idx + anchor.length + Math.floor(READ_GUARD_EXCERPT / 3));
-        const head = lo > 0 ? "…\n" : "";
-        const tail = hi < text.length ? "\n…" : "";
-        return `\n\n当前文件里这段的现场（old_text 仍然命中）：\n${head}${text.slice(lo, hi)}${tail}`;
-      }
-    }
-    const excerpt = text.slice(0, READ_GUARD_EXCERPT);
-    const tail = text.length > READ_GUARD_EXCERPT ? "\n…" : "";
-    return `\n\n当前文件开头（对照着改锚点）：\n${excerpt}${tail}`;
-  } catch {
-    return "";
-  }
-}
-
-function checkReadState(fp: string, anchor?: string | null): string | null {
-  const kind = readStateKind(fp);
-  if (kind === "unread") {
-    return `Error: File has not been read yet. Use read_file first before modifying: ${displayPath(fp)}${guardExcerpt(fp, anchor)}`;
-  }
-  if (kind === "stale") {
-    return `Error: File changed since last read. Re-read it before modifying: ${displayPath(fp)}${guardExcerpt(fp, anchor)}`;
-  }
-  return null;
 }
 
 function splitBom(raw: string): { bom: string; content: string } {
@@ -285,14 +257,14 @@ function generateSimpleDiff(before: string, after: string): string {
   return out.slice(0, 120).join("\n");
 }
 
-function jsonSyntaxWarning(fp: string, updated: string): string {
+function jsonSyntaxWarning(fp: string, updated: string, env: RuntimeEnv): string {
   if (path.extname(fp).toLowerCase() !== ".json") return "";
   try {
     JSON.parse(updated);
     return "";
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return `\nWARNING: ${displayPath(fp)} is NOT valid JSON after this change (${msg}). The file was written anyway — fix the syntax before using it.`;
+    return `\nWARNING: ${displayPath(fp, env)} is NOT valid JSON after this change (${msg}). The file was written anyway — fix the syntax before using it.`;
   }
 }
 
@@ -301,11 +273,11 @@ function jsonSyntaxWarning(fp: string, updated: string): string {
 export const READ_FILE_DEFINITION: ToolDefinition = {
   name: "read_file",
   usageHint:
-    'returns numbered lines ("  1|code"). Use offset/limit for large files. Pass a directory path to list contents. Always read before editing.',
+    'returns numbered lines ("  1|code"). Use offset/limit for large files. Pass a directory path to list contents.',
   description:
-    "Read a UTF-8 text file with stable line numbers, or list a directory — instead of bash cat/head/sed -n/ls. " +
-    "Read before editing or overwriting an existing file. Large files are paged by line range; use offset and " +
-    "limit to continue. Binary-looking files are refused instead of decoded blindly.",
+    "Read a UTF-8 text file with stable line numbers, or list a directory. " +
+    "Large files are paged by line range using offset and limit. " +
+    "Binary-looking files are refused.",
   inputSchema: {
     type: "object",
     properties: {
@@ -322,20 +294,35 @@ export const READ_FILE_DEFINITION: ToolDefinition = {
   asyncCapable: true,
 };
 
-function listDirectory(dp: string, limit = 200): string {
-  const entries = fs.readdirSync(dp, { withFileTypes: true }).sort((a, b) => {
-    const ad = a.isDirectory() ? 0 : 1;
-    const bd = b.isDirectory() ? 0 : 1;
+function childTarget(parent: ResolvedFileTarget, name: string): ResolvedFileTarget {
+  return {
+    rootKind: parent.rootKind,
+    rootPath: parent.rootPath,
+    relPath: parent.relPath ? `${parent.relPath}/${name}` : name,
+  };
+}
+
+async function listDirectory(
+  target: ResolvedFileTarget,
+  dp: string,
+  backend: FileBackend,
+  env: RuntimeEnv,
+  limit = 200,
+): Promise<string> {
+  const entries = (await backend.readdir(target)).sort((a, b) => {
+    const ad = a.isDirectory ? 0 : 1;
+    const bd = b.isDirectory ? 0 : 1;
     if (ad !== bd) return ad - bd;
     return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
   });
-  const lines = [`Directory: ${displayPath(dp)}/`];
+  const lines = [`Directory: ${displayPath(dp, env)}/`];
   for (const entry of entries.slice(0, limit)) {
-    const prefix = entry.isDirectory() ? "d " : "f ";
+    const prefix = entry.isDirectory ? "d " : "f ";
     let size = "";
-    if (entry.isFile()) {
+    if (entry.isFile) {
       try {
-        size = ` (${fs.statSync(path.join(dp, entry.name)).size} bytes)`;
+        const st = await backend.stat(childTarget(target, entry.name));
+        size = st ? ` (${st.size} bytes)` : " (size unavailable)";
       } catch {
         size = " (size unavailable)";
       }
@@ -348,13 +335,17 @@ function listDirectory(dp: string, limit = 200): string {
   return lines.join("\n");
 }
 
-export const runRead: ToolHandler = (args) => {
+export const runRead: ToolHandler = async (args) => {
   try {
-    const fp = safePath(String(args.path ?? ""), "r");
-    if (fs.existsSync(fp) && fs.statSync(fp).isDirectory()) {
-      return listDirectory(fp);
+    const env = getRuntimeEnv();
+    const backend = env.effectiveFileBackend;
+    const target = backend.resolveTarget(String(args.path ?? ""), env, "read");
+    const fp = targetToLogicalPath(target);
+    const st = await backend.stat(target);
+    if (st?.isDirectory) {
+      return await listDirectory(target, fp, backend, env);
     }
-    const text = readTextFile(fp);
+    const text = await readTextFile(target, fp, backend, env);
     const normalizedText = normalizeToLf(text);
     const allLines = normalizedText.length === 0 ? [] : normalizedText.split("\n");
     if (allLines.length > 0 && normalizedText.endsWith("\n")) {
@@ -371,11 +362,11 @@ export const runRead: ToolHandler = (args) => {
     const end = Math.min(total, start + pageLimit);
     const selected = allLines.slice(start, end);
     const numbered = selected.map((line, i) => `${String(start + i + 1).padStart(6, " ")}|${line}`);
-    let header = `(${displayPath(fp)}: showing lines ${start + 1}-${end} of ${total})`;
+    let header = `(${displayPath(fp, env)}: showing lines ${start + 1}-${end} of ${total})`;
     if (end < total) {
       header += ` Use offset=${end + 1} to continue.`;
     }
-    rememberRead(fp);
+    await rememberRead(target, fp, backend, env);
     return truncateChars(`${header}\n${numbered.length > 0 ? numbered.join("\n") : "(empty file)"}`);
   } catch (err) {
     return `Error: ${err instanceof Error ? err.message : String(err)}`;
@@ -386,13 +377,10 @@ export const runRead: ToolHandler = (args) => {
 
 export const WRITE_FILE_DEFINITION: ToolDefinition = {
   name: "write_file",
-  usageHint:
-    "create or overwrite a file. Both 'path' and 'content' are REQUIRED in one JSON object. Prefer edit_file or apply_patch for existing files.",
+  usageHint: "create or overwrite a UTF-8 text file with complete content ('path' and 'content' required).",
   description:
     "Create a new UTF-8 text file or overwrite an existing one with the complete provided content. " +
-    "Parent directories are created automatically. For safety, overwriting an existing file requires that you " +
-    "have read it with read_file in this process and that it has not changed since that read; use edit_file " +
-    "for smaller edits to existing files. Send the entire desired file content in one call, not chunks.",
+    "Parent directories are created automatically. Set overwrite=false to refuse overwriting an existing file.",
   inputSchema: {
     type: "object",
     properties: {
@@ -403,8 +391,7 @@ export const WRITE_FILE_DEFINITION: ToolDefinition = {
       content: { type: "string", description: "Complete UTF-8 file content to write." },
       overwrite: {
         type: "boolean",
-        description:
-          "Whether an existing file may be overwritten. Defaults to true, still requiring a prior read.",
+        description: "Whether an existing file may be overwritten. Defaults to true.",
       },
     },
     required: ["path", "content"],
@@ -412,33 +399,33 @@ export const WRITE_FILE_DEFINITION: ToolDefinition = {
   requiredParams: ["path", "content"],
 };
 
-export const runWrite: ToolHandler = (args) => {
+export const runWrite: ToolHandler = async (args) => {
   try {
-    const fp = safePath(String(args.path ?? ""), "rw");
+    const env = getRuntimeEnv();
+    const backend = env.effectiveFileBackend;
+    const target = backend.resolveTarget(String(args.path ?? ""), env, "write");
+    const fp = targetToLogicalPath(target);
     const content = String(args.content ?? "");
     const overwrite = args.overwrite !== false;
-    if (fs.existsSync(fp) && fs.statSync(fp).isDirectory()) {
-      return `Error: Cannot write file because path is a directory: ${displayPath(fp)}`;
+    const prev = await backend.stat(target);
+    if (prev?.isDirectory) {
+      return `Error: Cannot write file because path is a directory: ${displayPath(fp, env)}`;
     }
-    const existed = fs.existsSync(fp);
+    const existed = prev !== null;
     if (existed && !overwrite) {
-      return `Error: File already exists and overwrite=false: ${displayPath(fp)}`;
+      return `Error: File already exists and overwrite=false: ${displayPath(fp, env)}`;
     }
-    if (existed) {
-      const err = checkReadState(fp);
-      if (err) return err.replace("modifying", "overwriting");
-    }
-    fs.mkdirSync(path.dirname(fp), { recursive: true });
-    const oldSize = existed ? fs.statSync(fp).size : 0;
-    fs.writeFileSync(fp, content, "utf8");
-    rememberRead(fp);
-    const bytes = Buffer.byteLength(content, "utf8");
+    const oldSize = prev ? prev.size : 0;
+    const data = Buffer.from(content, "utf8");
+    await backend.writeBytes(target, data, { mkdirp: true });
+    await rememberRead(target, fp, backend, env);
+    const bytes = data.length;
     const normContent = normalizeToLf(content);
     const lineCount =
       normContent.length === 0
         ? 0
         : (normContent.endsWith("\n") ? normContent.slice(0, -1) : normContent).split("\n").length;
-    const disp = displayPath(fp);
+    const disp = displayPath(fp, env);
     if (existed) {
       return `Wrote ${bytes} bytes (${lineCount} lines) to ${disp} (overwritten, was ${oldSize} bytes)`;
     }
@@ -453,11 +440,11 @@ export const runWrite: ToolHandler = (args) => {
 export const EDIT_FILE_DEFINITION: ToolDefinition = {
   name: "edit_file",
   usageHint:
-    "str_replace (old_text -> new_text). old_text must be unique — include more context if ambiguous. Set replace_all=true to replace every occurrence. You MUST read_file before editing.",
+    "str_replace (old_text -> new_text). old_text must be unique — include more context if ambiguous. Set replace_all=true to replace every occurrence.",
   description:
-    "Replace text in an existing UTF-8 file using an exact, unique old_text snippet. Read the file first, then " +
-    "include enough surrounding context that old_text matches exactly once. If multiple identical occurrences " +
-    "should all change, set replace_all=true. The tool preserves BOM and dominant line endings and returns a diff.",
+    "Replace text in an existing UTF-8 file using an exact, unique old_text snippet. Include enough surrounding " +
+    "context so old_text matches once, or set replace_all=true to replace every occurrence. " +
+    "Preserves BOM and dominant line endings and returns a diff.",
   inputSchema: {
     type: "object",
     properties: {
@@ -478,42 +465,37 @@ function normalizedForDiagnostic(text: string): string {
   return text.replace(/[ \t]+/g, " ").trim();
 }
 
-export const runEdit: ToolHandler = (args) => {
+export const runEdit: ToolHandler = async (args) => {
   try {
+    const env = getRuntimeEnv();
+    const backend = env.effectiveFileBackend;
     const rawPath = String(args.path ?? "");
     const oldText = String(args.old_text ?? "");
     const newText = String(args.new_text ?? "");
     const replaceAll = args.replace_all === true;
 
-    const fp = safePath(rawPath, "rw");
-    let staleNote = "";
-    const kind = readStateKind(fp);
-    if (kind === "unread") {
-      return `Error: File has not been read yet. Use read_file first before modifying: ${displayPath(fp)}${guardExcerpt(fp, oldText)}`;
-    }
-    const rawContent = readTextFile(fp);
+    const target = backend.resolveTarget(rawPath, env, "write");
+    const fp = targetToLogicalPath(target);
+    const kind = await readStateKind(target, fp, backend, env);
+    const rawContent = await readTextFile(target, fp, backend, env);
     const { bom, content } = splitBom(rawContent);
     const originalEnding = detectLineEnding(content);
     const normalized = normalizeToLf(content);
     const normOld = normalizeToLf(oldText);
     const normNew = normalizeToLf(newText);
 
-    if (kind === "stale") {
-      const hits = countOccurrences(normalized, normOld);
-      if (replaceAll || hits !== 1) {
-        return `Error: File changed since last read. Re-read it before modifying: ${displayPath(fp)}${guardExcerpt(fp, oldText)}`;
-      }
-      staleNote =
-        "\n这个文件在你上次读过之后**被改动过**（不是你改的）。old_text 仍然唯一命中，" +
-        "所以这次替换照做了；但你手里那份内容已经不是最新的——接着改之前先重读一遍。";
-    }
+    const staleNote =
+      kind === "stale"
+        ? "\n这个文件在你上次读过之后**被改动过**（不是你改的）。old_text 仍然命中，" +
+          "所以这次替换照做了；但你手里那份内容已经不是最新的——接着改之前先重读一遍。"
+        : "";
 
     if (normOld === "") {
       return "Error: old_text must not be empty.";
     }
     if (normOld === normNew) {
       return (
-        `No change: old_text 与 new_text 完全相同，${displayPath(fp)} 未改动` +
+        `No change: old_text 与 new_text 完全相同，${displayPath(fp, env)} 未改动` +
         "（它已经是你想要的样子了；如果你想改的是别处，换一个 old_text）。"
       );
     }
@@ -546,14 +528,14 @@ export const runEdit: ToolHandler = (args) => {
     }
 
     const finalContent = bom + restoreLineEndings(updated, originalEnding);
-    fs.writeFileSync(fp, finalContent, "utf8");
-    rememberRead(fp);
+    await backend.writeBytes(target, Buffer.from(finalContent, "utf8"), { mkdirp: true });
+    await rememberRead(target, fp, backend, env);
     const label = replaceAll ? "replace_all" : "exact";
     const diffOut = generateSimpleDiff(normalized, updated);
     return (
-      `Edited ${displayPath(fp)} (${label}, ${count} replacement${count !== 1 ? "s" : ""})` +
+      `Edited ${displayPath(fp, env)} (${label}, ${count} replacement${count !== 1 ? "s" : ""})` +
       staleNote +
-      jsonSyntaxWarning(fp, updated) +
+      jsonSyntaxWarning(fp, updated, env) +
       (diffOut ? `\n${diffOut}` : "")
     );
   } catch (err) {
@@ -683,13 +665,11 @@ function applyHunks(lines: string[], hunks: readonly PatchHunk[], rawPath: strin
 
 export const APPLY_PATCH_DEFINITION: ToolDefinition = {
   name: "apply_patch",
-  usageHint:
-    "apply a patch using @@ context lines for positioning and +/- for line changes. You MUST read_file before patching. Best for large edits.",
+  usageHint: "apply unified-diff hunks using @@ context lines and +/- line changes.",
   description:
-    "Apply one or more unified-diff style hunks to an existing file. Read the file first. Prefer this for " +
-    "multi-line or multi-hunk edits where exact search/replace would be awkward. Each hunk should include context " +
+    "Apply one or more unified-diff style hunks to an existing file. Each hunk includes context " +
     "lines beginning with a space, deleted lines beginning with '-', and added lines beginning with '+'. Ambiguous " +
-    "or stale hunks are rejected rather than guessed.",
+    "or non-matching hunks are rejected.",
   inputSchema: {
     type: "object",
     properties: {
@@ -704,15 +684,16 @@ export const APPLY_PATCH_DEFINITION: ToolDefinition = {
   requiredParams: ["path", "patch"],
 };
 
-export const runApplyPatch: ToolHandler = (args) => {
+export const runApplyPatch: ToolHandler = async (args) => {
   try {
+    const env = getRuntimeEnv();
+    const backend = env.effectiveFileBackend;
     const rawPath = String(args.path ?? "");
     const patch = String(args.patch ?? "");
-    const fp = safePath(rawPath, "rw");
-    const readErr = checkReadState(fp);
-    if (readErr) return readErr;
+    const target = backend.resolveTarget(rawPath, env, "write");
+    const fp = targetToLogicalPath(target);
 
-    const rawContent = readTextFile(fp);
+    const rawContent = await readTextFile(target, fp, backend, env);
     const { bom, content } = splitBom(rawContent);
     const originalEnding = detectLineEnding(content);
     const normalized = normalizeToLf(content);
@@ -730,16 +711,16 @@ export const runApplyPatch: ToolHandler = (args) => {
     if (typeof applied === "string") return applied;
     const updated = applied.join("\n");
     if (updated === normalized) {
-      return `No changes applied to ${displayPath(fp)}.`;
+      return `No changes applied to ${displayPath(fp, env)}.`;
     }
 
     const finalContent = bom + restoreLineEndings(updated, originalEnding);
-    fs.writeFileSync(fp, finalContent, "utf8");
-    rememberRead(fp);
+    await backend.writeBytes(target, Buffer.from(finalContent, "utf8"), { mkdirp: true });
+    await rememberRead(target, fp, backend, env);
     const diffOut = generateSimpleDiff(normalized, updated);
     return (
-      `Patched ${displayPath(fp)} (${hunks.length} hunk${hunks.length !== 1 ? "s" : ""})` +
-      `${jsonSyntaxWarning(fp, updated)}\n${diffOut}`
+      `Patched ${displayPath(fp, env)} (${hunks.length} hunk${hunks.length !== 1 ? "s" : ""})` +
+      `${jsonSyntaxWarning(fp, updated, env)}\n${diffOut}`
     );
   } catch (err) {
     return `Error: ${err instanceof Error ? err.message : String(err)}`;
@@ -1084,17 +1065,17 @@ function isHiddenRelative(relPosix: string): boolean {
 
 function isWithinRoot(target: string, root: string): boolean {
   const rel = path.relative(root, target);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 // ── glob ──
 
 export const GLOB_DEFINITION: ToolDefinition = {
   name: "glob",
-  usageHint: "find files by pattern (e.g. '*.py', '**/*.ts'). Prefer over bash find.",
+  usageHint: "find files or directories by glob pattern (e.g. '*.py', '**/*.ts').",
   description:
-    "Find files or directories by glob pattern, sorted by modification time newest first. Prefer glob over bash/find " +
-    "when locating paths. A bare name like '*.py' searches recursively as '**/*.py'. Common bulky directories such " +
+    "Find files or directories by glob pattern, sorted by modification time newest first. " +
+    "A bare name like '*.py' searches recursively as '**/*.py'. Common bulky directories such " +
     "as .git, node_modules, build, and dist are skipped. Hidden paths are skipped unless include_hidden=true or the " +
     "pattern explicitly mentions a hidden segment.",
   inputSchema: {
@@ -1114,13 +1095,17 @@ export const GLOB_DEFINITION: ToolDefinition = {
   asyncCapable: true,
 };
 
-export const runGlob: ToolHandler = (args) => {
+export const runGlob: ToolHandler = async (args) => {
   try {
+    const env = getRuntimeEnv();
+    const backend = env.effectiveFileBackend;
     const rawPattern = String(args.pattern ?? "").trim();
     if (!rawPattern) return "Error: pattern is required";
     const rawBase = typeof args.path === "string" && args.path.trim() ? args.path : ".";
-    const base = safePath(rawBase, "r");
-    if (!fs.existsSync(base) || !fs.statSync(base).isDirectory()) {
+    const baseTarget = backend.resolveTarget(rawBase, env, "read");
+    const base = targetToLogicalPath(baseTarget);
+    const baseStat = await backend.stat(baseTarget);
+    if (!baseStat || !baseStat.isDirectory) {
       return `Error: ${rawBase} is not a directory`;
     }
     const maxResults = clampInt(args.max_results, 100, 1, GLOB_MAX_RESULTS);
@@ -1128,26 +1113,49 @@ export const runGlob: ToolHandler = (args) => {
     const searchPattern =
       rawPattern.startsWith("**/") || rawPattern.includes("/") ? rawPattern : `**/${rawPattern}`;
     const allowHidden = includeHidden || patternMentionsHidden(searchPattern);
+
+    if (typeof backend.glob === "function") {
+      const remoteMatches = await backend.glob(baseTarget, { pattern: searchPattern, limit: maxResults + 1 });
+      const filtered = remoteMatches.filter((rel) => allowHidden || !isHiddenRelative(rel));
+      if (filtered.length === 0) {
+        return `No files matching '${searchPattern}' in ${displayPath(base, env)}`;
+      }
+      const limited = filtered.slice(0, maxResults);
+      const lines = [
+        `[searched in: ${displayPath(base, env)}]`,
+        ...limited.map((rel) => {
+          const joined = rel ? targetToLogicalPath(childTarget(baseTarget, rel)) : base;
+          return displayPath(joined, env);
+        }),
+      ];
+      if (filtered.length > maxResults) {
+        lines.push(`... and ${filtered.length - maxResults} more`);
+      }
+      return lines.join("\n");
+    }
+
     const matchers = [compileGlobMatcher(searchPattern)];
     if (searchPattern.startsWith("**/")) {
       matchers.push(compileGlobMatcher(searchPattern.slice(3)));
     }
-
     const patternSegments = new Set(searchPattern.split("/"));
     const matches: { abs: string; mtimeMs: number }[] = [];
+    const localMode = isLocalFileBackend(backend);
     const visitedRealDirs = new Set<string>();
     let visitedEntries = 0;
     let scanCapped = false;
-    try {
-      visitedRealDirs.add(fs.realpathSync(base));
-    } catch {
-      visitedRealDirs.add(base);
-    }
-    const walk = (dir: string): void => {
-      if (scanCapped) return;
-      let entries: fs.Dirent[];
+    if (localMode) {
       try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
+        visitedRealDirs.add(fs.realpathSync(base));
+      } catch {
+        visitedRealDirs.add(base);
+      }
+    }
+    const walk = async (curTarget: ResolvedFileTarget, relDir: string): Promise<void> => {
+      if (scanCapped) return;
+      let entries;
+      try {
+        entries = await backend.readdir(curTarget);
       } catch {
         return;
       }
@@ -1156,12 +1164,13 @@ export const runGlob: ToolHandler = (args) => {
           scanCapped = true;
           return;
         }
-        const full = path.join(dir, entry.name);
-        const rel = path.relative(base, full).split(path.sep).join("/");
-        let isDir = entry.isDirectory();
+        const entryTarget = childTarget(curTarget, entry.name);
+        const full = targetToLogicalPath(entryTarget);
+        const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+        let isDir = entry.isDirectory;
         let realTarget: string | null = null;
-        // Prevent following symlinks escaping base root, and resolve symlink target type via statSync.
-        if (entry.isSymbolicLink()) {
+        if (entry.isSymbolicLink) {
+          if (!localMode) continue;
           try {
             realTarget = fs.realpathSync(full);
             if (!isWithinRoot(realTarget, base)) continue;
@@ -1179,30 +1188,33 @@ export const runGlob: ToolHandler = (args) => {
         if (matchers.some((fn) => fn(rel))) {
           let mtimeMs = 0;
           try {
-            mtimeMs = fs.statSync(full).mtimeMs;
+            const st = await backend.stat(entryTarget);
+            mtimeMs = st?.mtimeMs ?? 0;
           } catch {
             // ignore
           }
           matches.push({ abs: full, mtimeMs });
         }
         if (isDir) {
-          const dirKey = realTarget ?? full;
-          if (visitedRealDirs.has(dirKey)) continue;
-          visitedRealDirs.add(dirKey);
-          walk(full);
+          if (localMode) {
+            const dirKey = realTarget ?? full;
+            if (visitedRealDirs.has(dirKey)) continue;
+            visitedRealDirs.add(dirKey);
+          }
+          await walk(entryTarget, rel);
         }
       }
     };
-    walk(base);
+    await walk(baseTarget, "");
 
     matches.sort((a, b) => b.mtimeMs - a.mtimeMs);
     if (matches.length === 0) {
       return scanCapped
-        ? `No files matching '${searchPattern}' in ${displayPath(base)} (scan capped at ${MAX_GLOB_ENTRIES} entries)`
-        : `No files matching '${searchPattern}' in ${displayPath(base)}`;
+        ? `No files matching '${searchPattern}' in ${displayPath(base, env)} (scan capped at ${MAX_GLOB_ENTRIES} entries)`
+        : `No files matching '${searchPattern}' in ${displayPath(base, env)}`;
     }
     const limited = matches.slice(0, maxResults);
-    const lines = [`[searched in: ${displayPath(base)}]`, ...limited.map((m) => displayPath(m.abs))];
+    const lines = [`[searched in: ${displayPath(base, env)}]`, ...limited.map((m) => displayPath(m.abs, env))];
     if (matches.length > maxResults) {
       lines.push(`... and ${matches.length - maxResults} more`);
     }
@@ -1219,12 +1231,11 @@ export const runGlob: ToolHandler = (args) => {
 
 export const GREP_DEFINITION: ToolDefinition = {
   name: "grep",
-  usageHint: "search file contents by regex. Prefer over bash grep/rg. Supports include filter.",
+  usageHint: "search UTF-8 file contents by regex or literal string, with optional include glob filter.",
   description:
-    "Search UTF-8 text file contents by regex, returning file:line:content matches. Prefer grep over bash/rg/grep " +
-    "commands for code search because it has workspace scoping, result caps, and binary/bulky directory filtering. " +
-    "Use include for a glob filter such as '*.py' or 'src/**/*.ts'. Set literal=true when searching for exact text " +
-    "rather than regex syntax.",
+    "Search UTF-8 text file contents by regex, returning file:line:content matches with workspace scoping, " +
+    "result caps, and binary/bulky directory filtering. " +
+    "Use include for a glob filter such as '*.py' or 'src/**/*.ts', or set literal=true for plain-text matching.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1389,17 +1400,171 @@ function grepWithTs(
   return truncateChars(hits.join("\n"));
 }
 
+async function grepWithBackend(
+  pattern: string,
+  baseTarget: ResolvedFileTarget,
+  backend: FileBackend,
+  env: RuntimeEnv,
+  options: {
+    include: string | null;
+    maxResults: number;
+    literal: boolean;
+    caseSensitive: boolean;
+    includeHidden: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<string> {
+  const flags = options.caseSensitive ? "" : "i";
+  if (!options.literal) {
+    assertSafeFallbackRegex(pattern);
+  }
+  const escaped = options.literal ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : pattern;
+  const compiled = new RegExp(escaped, flags);
+  const includeMatcher = options.include
+    ? compileGlobMatcher(options.include.includes("/") ? options.include : `**/${options.include}`)
+    : null;
+  const includeBareMatcher =
+    options.include && !options.include.includes("/") ? compileGlobMatcher(options.include) : null;
+
+  const files: ResolvedFileTarget[] = [];
+  const baseStat = await backend.stat(baseTarget);
+  if (!baseStat) return "";
+  if (baseStat.isFile) {
+    files.push(baseTarget);
+  } else if (baseStat.isDirectory) {
+    const walk = async (curTarget: ResolvedFileTarget, relDir: string): Promise<void> => {
+      if (files.length >= MAX_GREP_FILES || options.signal?.aborted) return;
+      let entries;
+      try {
+        entries = await backend.readdir(curTarget);
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (files.length >= MAX_GREP_FILES || options.signal?.aborted) return;
+        if (entry.isSymbolicLink) continue;
+        const entryTarget = childTarget(curTarget, entry.name);
+        const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+        if (entry.isDirectory) {
+          if (COMMON_SKIP_DIRS.has(entry.name)) continue;
+          if (!options.includeHidden && entry.name.startsWith(".")) continue;
+          await walk(entryTarget, rel);
+        } else if (entry.isFile) {
+          if (!options.includeHidden && entry.name.startsWith(".")) continue;
+          if (includeMatcher && !includeMatcher(rel) && !includeBareMatcher?.(entry.name)) {
+            continue;
+          }
+          files.push(entryTarget);
+        }
+      }
+    };
+    await walk(baseTarget, "");
+  }
+
+  const hits: string[] = [];
+  let truncated = false;
+  for (const ft of files) {
+    if (options.signal?.aborted) break;
+    try {
+      const st = await backend.stat(ft);
+      if (!st || !st.isFile || st.size > TEXT_FILE_MAX_BYTES) continue;
+      const raw = await backend.readBytes(ft, { maxBytes: TEXT_FILE_MAX_BYTES + 1 });
+      if (raw.length > TEXT_FILE_MAX_BYTES) continue;
+      const buf = Buffer.from(raw);
+      if (looksBinary(buf)) continue;
+      const lines = buf.toString("utf8").split(/\r?\n/);
+      const disp = displayPath(targetToLogicalPath(ft), env);
+      for (let i = 0; i < lines.length; i++) {
+        if (compiled.test(lines[i]!)) {
+          hits.push(`${disp}:${i + 1}:${lines[i]}`);
+          if (hits.length >= options.maxResults) {
+            truncated = true;
+            break;
+          }
+        }
+      }
+    } catch {
+      continue;
+    }
+    if (truncated) break;
+  }
+
+  if (hits.length === 0) return "";
+  if (truncated) hits.push(`... results truncated at ${options.maxResults}`);
+  return truncateChars(hits.join("\n"));
+}
+
 export const runGrep: ToolHandler = async (args) => {
   try {
+    const env = getRuntimeEnv();
+    const backend = env.effectiveFileBackend;
     const pattern = String(args.pattern ?? "");
     if (!pattern) return "Error: pattern is required";
     const rawBase = typeof args.path === "string" && args.path.trim() ? args.path : ".";
-    const base = safePath(rawBase, "r");
-    if (!fs.existsSync(base)) {
+    const baseTarget = backend.resolveTarget(rawBase, env, "read");
+    const base = targetToLogicalPath(baseTarget);
+    const baseStat = await backend.stat(baseTarget);
+    if (!baseStat) {
       return `Error: path does not exist: ${rawBase}`;
     }
 
-    const env = getRuntimeEnv();
+    const maxResults = clampInt(args.max_results, 50, 1, SEARCH_MAX_RESULTS);
+    const literal = args.literal === true;
+    const caseSensitive = args.case_sensitive !== false;
+    const includeHidden = args.include_hidden === true;
+    const include = typeof args.include === "string" && args.include.trim() ? args.include.trim() : null;
+    const signal = getToolRuntimeContext().signal;
+
+    // Validate regex upfront even when using pushdown or rg
+    if (!literal) {
+      try {
+        new RegExp(pattern, caseSensitive ? "" : "i");
+      } catch (reErr) {
+        return `Error: Invalid regex: ${reErr instanceof Error ? reErr.message : String(reErr)}`;
+      }
+    }
+
+    if (typeof backend.grep === "function") {
+      const effectivePattern = literal ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : pattern;
+      const remoteHitsRaw = await backend.grep(baseTarget, {
+        pattern: effectivePattern,
+        glob: include ?? undefined,
+        caseInsensitive: !caseSensitive,
+        includeHidden,
+        maxMatches: maxResults + 1,
+      });
+      const remoteHits = includeHidden
+        ? remoteHitsRaw
+        : remoteHitsRaw.filter(
+            (h) =>
+              !h.path
+                .split("/")
+                .some((seg) => seg.startsWith(".") && seg !== "." && seg !== ".."),
+          );
+      const limited = remoteHits.slice(0, maxResults);
+      if (limited.length === 0) return `No matches for '${pattern}' in ${displayPath(base, env)}`;
+      const outLines = limited.map((h) => {
+        const joined = h.path ? targetToLogicalPath(childTarget(baseTarget, h.path)) : base;
+        return `${displayPath(joined, env)}:${h.line}:${h.text}`;
+      });
+      if (remoteHits.length > maxResults) {
+        outLines.push(`... results truncated at ${maxResults}`);
+      }
+      return truncateChars(outLines.join("\n"));
+    }
+
+    if (!isLocalFileBackend(backend)) {
+      const output = await grepWithBackend(pattern, baseTarget, backend, env, {
+        include,
+        maxResults,
+        literal,
+        caseSensitive,
+        includeHidden,
+        signal,
+      });
+      return output || `No matches for '${pattern}' in ${displayPath(base, env)}`;
+    }
+
     const ws = canonicalizePath(env.requireWorkspaceDir());
     // Compute scopeRoot from the LEXICAL target path (without following target symlinks into
     // another authorized root such as readOnlyRoots or homeRwAllowlist).
@@ -1424,22 +1589,6 @@ export const runGrep: ToolHandler = async (args) => {
     const scopeRoot = matchingRoots.sort((a, b) => b.length - a.length)[0]!;
     if (!isWithinRoot(base, scopeRoot)) {
       return `No matches for '${pattern}' in ${rawBase}`;
-    }
-
-    const maxResults = clampInt(args.max_results, 50, 1, SEARCH_MAX_RESULTS);
-    const literal = args.literal === true;
-    const caseSensitive = args.case_sensitive !== false;
-    const includeHidden = args.include_hidden === true;
-    const include = typeof args.include === "string" && args.include.trim() ? args.include.trim() : null;
-    const signal = getToolRuntimeContext().signal;
-
-    // Validate regex upfront even when using rg
-    if (!literal) {
-      try {
-        new RegExp(pattern, caseSensitive ? "" : "i");
-      } catch (reErr) {
-        return `Error: Invalid regex: ${reErr instanceof Error ? reErr.message : String(reErr)}`;
-      }
     }
 
     // Try fast non-blocking ripgrep when searching within workspace; fall back to pure-TS walker only if rg is absent
@@ -1476,7 +1625,7 @@ export const runGrep: ToolHandler = async (args) => {
         });
         const allLines = stdout.split(/\r?\n/).filter(Boolean);
         const limited = allLines.slice(0, maxResults);
-        if (limited.length === 0) return `No matches for '${pattern}' in ${displayPath(base)}`;
+        if (limited.length === 0) return `No matches for '${pattern}' in ${displayPath(base, env)}`;
         if (allLines.length > maxResults) {
           limited.push(`... results truncated at ${maxResults}`);
         }
@@ -1493,7 +1642,7 @@ export const runGrep: ToolHandler = async (args) => {
           return "Error: Search aborted.";
         }
         if (e.status === 1 || e.code === 1) {
-          return `No matches for '${pattern}' in ${displayPath(base)}`;
+          return `No matches for '${pattern}' in ${displayPath(base, env)}`;
         }
         if (e.status === 2 || e.code === 2) {
           const detail = (e.stderr || e.message || "invalid regex or search error").trim();
@@ -1517,7 +1666,7 @@ export const runGrep: ToolHandler = async (args) => {
       includeHidden,
       signal,
     });
-    return output || `No matches for '${pattern}' in ${displayPath(base)}`;
+    return output || `No matches for '${pattern}' in ${displayPath(base, env)}`;
   } catch (err) {
     return `Error: ${err instanceof Error ? err.message : String(err)}`;
   }
