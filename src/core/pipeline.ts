@@ -30,6 +30,7 @@ import {
 } from "../store/projection_fold.js";
 import type { ClaimedBatch, FinalBatch, RuntimeInputStore } from "../store/runtime_input_store.js";
 import type { SessionStore } from "../store/session_store.js";
+import type { RuntimeEnv } from "../tools/env.js";
 import {
   discardQueuedImages,
   drainQueuedImages,
@@ -112,6 +113,8 @@ const THINK_ONLY_NOTICE =
 
 export interface AgentLoopConfig {
   systemPrompt?: string | null;
+  /** When true, RuntimeWorker trusts `env.config.systemPrompt` as already resolved by the host factory and skips overwriting it with raw `descriptor.config.system_prompt` / `system_prompt_prefix`. */
+  systemPromptResolved?: boolean;
   model?: string | null;
   temperature?: number | null;
   maxTokens?: number | null;
@@ -404,6 +407,7 @@ export class AgentPipeline {
   readonly systemPrompt: string;
   readonly runtime: Runtime | null;
   readonly descriptor: RuntimeDescriptor | null;
+  readonly runtimeEnv: RuntimeEnv | null;
 
   constructor(options: {
     llm: LLMService;
@@ -413,6 +417,7 @@ export class AgentPipeline {
     bus?: AgentEventBus;
     runtime?: Runtime | null;
     descriptor?: RuntimeDescriptor | null;
+    runtimeEnv?: RuntimeEnv | null;
   }) {
     this.llm = options.llm;
     const cfg = options.config ?? {};
@@ -434,6 +439,7 @@ export class AgentPipeline {
     this.runtimeProjectors = cfg.runtimeProjectors ?? [];
     this.runtime = options.runtime ?? null;
     this.descriptor = options.descriptor ?? null;
+    this.runtimeEnv = options.runtimeEnv ?? null;
     this.systemPrompt = resolveRuntimeSystemPrompt({
       base: cfg.systemPrompt,
       injectToolDescriptions: this.config.injectToolDescriptions,
@@ -924,6 +930,7 @@ export class AgentPipeline {
       sessionId: sid,
       sendIndex: batch.sendIndex,
       ownerEpoch: batch.ownerEpoch,
+      cancelSeq: batch.cancelSeq,
       historicalEndIdx,
       history,
       store,
@@ -1039,6 +1046,7 @@ export class AgentPipeline {
     sessionId: string | null;
     sendIndex: number | null;
     ownerEpoch?: number | null;
+    cancelSeq?: number | null;
     historicalEndIdx?: number | null;
     history: LLMMessage[];
     store: SessionStore | null;
@@ -1070,6 +1078,7 @@ export class AgentPipeline {
       sessionId: string | null;
       sendIndex: number | null;
       ownerEpoch?: number | null;
+      cancelSeq?: number | null;
       historicalEndIdx?: number | null;
       history: LLMMessage[];
       store: SessionStore | null;
@@ -2015,6 +2024,7 @@ export class AgentPipeline {
                     assistantSeq,
                     toolCallId: tc.id,
                     ownerEpoch: ctx.ownerEpoch ?? null,
+                    cancelSeq: ctx.cancelSeq ?? null,
                     signal: execSignal,
                     runtime: this.runtime,
                     descriptor: this.descriptor,
@@ -2022,6 +2032,8 @@ export class AgentPipeline {
                     effectiveTools,
                     role: execRole,
                     config: this.config,
+                    hooks: this.hooks,
+                    runtimeEnv: this.runtimeEnv,
                     bus: this.bus,
                     messagedTargets: ctx.messagedTargets ?? null,
                   },

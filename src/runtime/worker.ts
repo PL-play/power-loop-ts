@@ -4,6 +4,7 @@ import { createTargetRef, createTrustedActor } from "../canonical/identifiers.js
 import { AgentEventBus, AgentEventType } from "../core/events.js";
 import { type AgentLoopConfig, AgentPipeline } from "../core/pipeline.js";
 import type { ToolExecutionRole } from "../core/tools.js";
+import { normalizeReasoningEffort } from "../llm/thinking_control.js";
 import { asInt } from "../store/db.js";
 import type { ClaimedBatch, RuntimeInputStore } from "../store/runtime_input_store.js";
 import {
@@ -24,6 +25,7 @@ import {
 } from "./event_subscriptions.js";
 import type { ExecutionEnvironment } from "./factory.js";
 import { outputResponseFormat } from "./spec.js";
+import { LEAF_AGENT_CTL_DEFINITION, wrapLeafAgentCliHandler } from "./subagent_cli.js";
 import type { Runtime } from "./runtime.js";
 
 interface ActiveTurn {
@@ -50,7 +52,8 @@ export class RuntimeWorker {
   private readonly fusedReservations = new Set<string>();
   private readonly pendingClaims = new Set<string>();
   private readonly pendingLlmClaims = new Set<string>();
-  private readonly suspendedSlots = new Set<string>();
+  private readonly pendingRewakes = new Set<string>();
+  private readonly suspendedSlotCounts = new Map<string, number>();
   private capacitySaturated = false;
   private readonly coalesceTimers = new Map<string, { timer: NodeJS.Timeout; dueMs: number }>();
   private readonly settledListeners = new Set<(sessionId: string, sendIndex: number) => void>();
@@ -78,7 +81,7 @@ export class RuntimeWorker {
   get activeCount(): number {
     let n = 0;
     for (const [sid, turn] of this.active.entries()) {
-      if (!turn.isDriver && !this.suspendedSlots.has(sid)) n += 1;
+      if (!turn.isDriver && !this.suspendedSlotCounts.has(sid)) n += 1;
     }
     return n;
   }
@@ -103,22 +106,29 @@ export class RuntimeWorker {
 
   /**
    * Temporarily suspend this session's LLM execution slot while it awaits an out-of-band
-   * child/background operation (e.g. `background_run(action="wait")`), preventing capacity=1
-   * self-deadlock while keeping the session's lease active and renewed.
+   * child/background operation (e.g. concurrent sync `SubagentManager.run` or `background_run(action="wait")`),
+   * using reference counting so sibling concurrent waits never prematurely clear suspension.
+   * Prevents capacity=1 self-deadlock while keeping the session's lease active and renewed.
    */
   async withSuspendedSlot<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
     const turn = this.active.get(sessionId);
-    if (!turn || turn.isDriver || this.suspendedSlots.has(sessionId)) {
+    if (!turn || turn.isDriver) {
       return await fn();
     }
-    this.suspendedSlots.add(sessionId);
-    if (this.isStarted) {
+    const prev = this.suspendedSlotCounts.get(sessionId) ?? 0;
+    this.suspendedSlotCounts.set(sessionId, prev + 1);
+    if (prev === 0 && this.isStarted) {
       this.trackBgTask(this.wakeQueuedSessions());
     }
     try {
       return await fn();
     } finally {
-      this.suspendedSlots.delete(sessionId);
+      const cur = this.suspendedSlotCounts.get(sessionId) ?? 0;
+      if (cur <= 1) {
+        this.suspendedSlotCounts.delete(sessionId);
+      } else {
+        this.suspendedSlotCounts.set(sessionId, cur - 1);
+      }
     }
   }
 
@@ -198,7 +208,10 @@ export class RuntimeWorker {
 
   releaseFuseReservation(sessionId: string, dispatched: boolean): void {
     this.fusedReservations.delete(sessionId);
-    if (!dispatched && this.isStarted && (this.suspendedSlots.size > 0 || this.capacitySaturated)) {
+    if (!dispatched && !this.active.has(sessionId) && this.pendingRewakes.delete(sessionId) && this.isStarted) {
+      this.trackBgTask(this.tryClaimSession(sessionId).then(() => undefined));
+    }
+    if (!dispatched && this.isStarted && (this.suspendedSlotCounts.size > 0 || this.capacitySaturated)) {
       this.capacitySaturated = false;
       this.trackBgTask(this.wakeQueuedSessions());
     }
@@ -241,6 +254,10 @@ export class RuntimeWorker {
     this.started = true;
 
     this.unsubWake = this.runtime.wakeTransport.subscribeWake((sid) => {
+      if (this.active.has(sid) || this.fusedReservations.has(sid) || this.pendingClaims.has(sid)) {
+        this.pendingRewakes.add(sid);
+        return;
+      }
       const claimTask = this.tryClaimSession(sid)
         .then(() => undefined)
         .catch((err) => {
@@ -487,10 +504,13 @@ export class RuntimeWorker {
       this.pendingClaims.delete(sessionId);
       if (reservedLlmSlot) {
         this.pendingLlmClaims.delete(sessionId);
-        if (!launchedNonDriver && this.isStarted && (this.suspendedSlots.size > 0 || this.capacitySaturated)) {
+        if (!launchedNonDriver && this.isStarted && (this.suspendedSlotCounts.size > 0 || this.capacitySaturated)) {
           this.capacitySaturated = false;
           this.trackBgTask(this.wakeQueuedSessions());
         }
+      }
+      if (!this.active.has(sessionId) && this.pendingRewakes.delete(sessionId) && this.isStarted) {
+        this.trackBgTask(this.tryClaimSession(sessionId).then(() => undefined));
       }
     }
   }
@@ -522,10 +542,13 @@ export class RuntimeWorker {
         const cur = this.active.get(sid);
         if (cur && cur.ownerEpoch === batch.ownerEpoch) {
           this.active.delete(sid);
-          this.suspendedSlots.delete(sid);
+          this.suspendedSlotCounts.delete(sid);
         }
         this.tasks.delete(task);
-        if (!isDriver && this.isStarted && (this.suspendedSlots.size > 0 || this.capacitySaturated)) {
+        if (!this.active.has(sid) && this.pendingRewakes.delete(sid) && this.isStarted) {
+          this.trackBgTask(this.tryClaimSession(sid).then(() => undefined));
+        }
+        if (!isDriver && this.isStarted && (this.suspendedSlotCounts.size > 0 || this.capacitySaturated)) {
           this.capacitySaturated = false;
           this.trackBgTask(this.wakeQueuedSessions());
         }
@@ -881,19 +904,22 @@ export class RuntimeWorker {
           ? "subagent"
           : "main";
 
-      // Compose descriptor-level system prompt + prefix overrides for ALL agent sessions (not just workflow_node).
+      // Compose descriptor-level system prompt + prefix overrides for ALL agent sessions (not just workflow_node),
+      // unless the host RuntimeFactory explicitly marked `env.config.systemPromptResolved = true` after rendering them.
       const rawSysPrompt = typeof dcfg.system_prompt === "string" ? dcfg.system_prompt : undefined;
       const rawSysPrefix =
         typeof dcfg.system_prompt_prefix === "string" && dcfg.system_prompt_prefix.trim()
           ? dcfg.system_prompt_prefix.trim()
           : undefined;
       let effectiveSystemPrompt = env.config?.systemPrompt ?? undefined;
-      if (rawSysPrompt !== undefined) {
-        effectiveSystemPrompt = rawSysPrefix ? `${rawSysPrefix}\n\n${rawSysPrompt}` : rawSysPrompt;
-      } else if (rawSysPrefix) {
-        effectiveSystemPrompt = effectiveSystemPrompt
-          ? `${rawSysPrefix}\n\n${effectiveSystemPrompt}`
-          : rawSysPrefix;
+      if (!env.config?.systemPromptResolved) {
+        if (rawSysPrompt !== undefined) {
+          effectiveSystemPrompt = rawSysPrefix ? `${rawSysPrefix}\n\n${rawSysPrompt}` : rawSysPrompt;
+        } else if (rawSysPrefix) {
+          effectiveSystemPrompt = effectiveSystemPrompt
+            ? `${rawSysPrefix}\n\n${effectiveSystemPrompt}`
+            : rawSysPrefix;
+        }
       }
 
       const rawOutputSchema =
@@ -929,10 +955,13 @@ export class RuntimeWorker {
           ? { temperature: dcfg.temperature }
           : {}),
         ...(typeof dcfg.reason === "boolean" ? { reason: dcfg.reason } : {}),
+        ...(normalizeReasoningEffort(dcfg.reasoning_effort) !== null
+          ? { reasoningEffort: normalizeReasoningEffort(dcfg.reasoning_effort) }
+          : {}),
         ...(effectiveResponseFormat !== undefined ? { responseFormat: effectiveResponseFormat } : {}),
       };
 
-      // Enforce execution-role allowedRoles, descriptor-level tool grant clamping, and agent depth cap.
+      // Enforce execution-role allowedRoles, descriptor-level tool grant clamping, and immutable agent depth cap.
       const rawToolsGrant = dcfg.tools;
       let effectiveRegistry = env.toolRegistry ? env.toolRegistry.filterByRole(execRole) : null;
       if (effectiveRegistry && Array.isArray(rawToolsGrant)) {
@@ -942,8 +971,26 @@ export class RuntimeWorker {
       }
       const agentDepth = typeof dcfg.agent_depth === "number" ? dcfg.agent_depth : batch.depth;
       const maxAgentDepth = typeof dcfg.max_agent_depth === "number" ? dcfg.max_agent_depth : 1;
-      if (effectiveRegistry && agentDepth >= maxAgentDepth && effectiveRegistry.has("spawn_agent")) {
-        effectiveRegistry.unregister("spawn_agent");
+      if (effectiveRegistry && agentDepth >= maxAgentDepth) {
+        for (const def of effectiveRegistry.definitions()) {
+          const cap = def.subagentCapability;
+          if (cap === "spawn" || cap === "manage" || (!cap && def.name === "spawn_agent")) {
+            effectiveRegistry.unregister(def.name);
+          } else if (cap === "cli") {
+            const existing = effectiveRegistry.get(def.name);
+            if (existing) {
+              // Swap to distinct immutable LEAF_AGENT_CTL_DEFINITION (never mutate frozen definition).
+              if (def.name !== LEAF_AGENT_CTL_DEFINITION.name) {
+                effectiveRegistry.unregister(def.name);
+              }
+              effectiveRegistry.register(
+                LEAF_AGENT_CTL_DEFINITION,
+                wrapLeafAgentCliHandler(existing.handler),
+                { overwrite: true },
+              );
+            }
+          }
+        }
       }
 
       const pipeline = new AgentPipeline({
@@ -954,6 +1001,7 @@ export class RuntimeWorker {
         bus,
         runtime: this.runtime,
         descriptor: batch.descriptor,
+        runtimeEnv: env.runtimeEnv ?? null,
       });
 
       const result = await pipeline.runTurn(batch, this.port, {
@@ -1320,6 +1368,7 @@ export class RuntimeWorker {
       clearTimeout(entry.timer);
     }
     this.coalesceTimers.clear();
+    this.pendingRewakes.clear();
     this.unsubWake?.();
     this.unsubWake = null;
     this.unsubCancel?.();

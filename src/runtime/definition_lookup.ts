@@ -1,5 +1,6 @@
 import type { RuntimeDescriptor } from "../canonical/descriptors.js";
 import { RuntimeRequestError } from "../canonical/errors.js";
+import type { ReasoningEffort } from "../llm/thinking_control.js";
 import { AgentSpec, type SubagentLifecycleValue } from "./spec.js";
 
 const FALLBACK_DEF_PROMPT =
@@ -26,6 +27,8 @@ export interface ResolvedAgentDefinitionInit {
   temperature?: number | null;
   model?: string | null;
   reason?: boolean | null;
+  reasoningEffort?: ReasoningEffort | null;
+  readOnly?: boolean;
   lifecycle?: SubagentLifecycleValue;
   aliases?: readonly string[];
   metadata?: Record<string, unknown>;
@@ -44,6 +47,8 @@ export class ResolvedAgentDefinition {
   readonly temperature: number | null;
   readonly model: string | null;
   readonly reason: boolean | null;
+  readonly reasoningEffort: ReasoningEffort | null;
+  readonly readOnly: boolean;
   readonly lifecycle: SubagentLifecycleValue;
   readonly aliases: readonly string[];
   readonly metadata: Readonly<Record<string, unknown>>;
@@ -61,12 +66,46 @@ export class ResolvedAgentDefinition {
     this.temperature = init.temperature ?? null;
     this.model = init.model ?? null;
     this.reason = init.reason ?? null;
+    this.reasoningEffort = init.reasoningEffort ?? null;
+    this.readOnly = Boolean(init.readOnly);
     this.lifecycle = init.lifecycle ?? "linked";
     this.aliases = Object.freeze(init.aliases ? [...init.aliases] : []);
     this.metadata = Object.freeze({ ...(init.metadata ?? {}) });
     this.descriptor = init.descriptor ?? null;
     Object.freeze(this);
   }
+}
+
+export interface SubagentRoleSummary {
+  name: string;
+  description?: string;
+  readOnly?: boolean;
+  model?: string | null;
+  aliases?: readonly string[];
+}
+
+export type CatalogDefinitionLookup = (
+  ctx: DefinitionLookupContext,
+) =>
+  | ResolvedAgentDefinition
+  | null
+  | undefined
+  | Promise<ResolvedAgentDefinition | null | undefined>;
+
+export interface DefinitionCatalog {
+  resolve: CatalogDefinitionLookup;
+  list?: (ctx: {
+    parentDescriptor: RuntimeDescriptor;
+    parentSessionId: string;
+    allowedDefinitions?: ReadonlySet<string> | null;
+  }) => readonly SubagentRoleSummary[] | Promise<readonly SubagentRoleSummary[]>;
+  /**
+   * Strict 3-state semantics:
+   * - `null` / `undefined`: unrestricted (all definitions in catalog permitted)
+   * - empty `Set` (`size === 0`): forbids all `--role` pre-defined roles
+   * - non-empty `Set`: strict allowlist of permitted role names
+   */
+  allowedDefinitions?: ReadonlySet<string> | null;
 }
 
 export type DefinitionLookup = (

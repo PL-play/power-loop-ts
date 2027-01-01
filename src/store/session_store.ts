@@ -151,8 +151,8 @@ function normalizeNoteKey(raw: string | null | undefined): string | null {
   }
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (trimmed.length > 64) {
-    throw new Error("note key too long (max 64 chars)");
+  if (trimmed.length > 100) {
+    throw new Error("note key too long (max 100 chars)");
   }
   if (/[\n\r\0]/.test(trimmed)) {
     throw new Error("note key must be a single line without control characters");
@@ -812,15 +812,27 @@ export class SessionStore {
 
   async listChildren(
     parentSessionId: string,
-    options: { limit?: number } = {},
+    options: {
+      limit?: number;
+      lifecycle?: "open" | "not_closed" | "all";
+      order?: "asc" | "desc";
+    } = {},
     reader: SqlExecutor = this.db,
   ): Promise<Row[]> {
     const limit = Math.max(1, Math.min(options.limit ?? 100, 1000));
+    const lifecycleFilter =
+      options.lifecycle === "open"
+        ? " AND lifecycle='open'"
+        : options.lifecycle === "not_closed"
+          ? " AND lifecycle<>'closed'"
+          : "";
+    const orderSql =
+      options.order === "desc" ? "ORDER BY created_at DESC, session_id DESC" : "ORDER BY created_at ASC, session_id ASC";
     return reader.fetchall(
       `SELECT session_id,parent_session_id,root_session_id,depth,session_kind,lifecycle,` +
         "execution_state,send_index,pending_count,wake_pending_count,cancel_propagation," +
         `descriptor_json,result_route_json,created_at,updated_at FROM ${this.t.sessions} ` +
-        "WHERE parent_session_id=? ORDER BY created_at ASC, session_id ASC LIMIT ?",
+        `WHERE parent_session_id=?${lifecycleFilter} ${orderSql} LIMIT ?`,
       [parentSessionId, limit],
     );
   }

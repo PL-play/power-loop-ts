@@ -4,11 +4,14 @@ import type { PricingSpec } from "../llm/pricing.js";
 import { type LLMTool, ToolNotFound, ToolValidationError } from "../llm/types.js";
 import type { Runtime } from "../runtime/runtime.js";
 import type { SessionStore } from "../store/session_store.js";
+import type { RuntimeEnv } from "../tools/env.js";
 import type { AgentEventBus } from "./events.js";
+import type { AgentHooks } from "./hooks.js";
 import type { AgentLoopConfig } from "./pipeline.js";
 
 export type ToolExecutionRole = "main" | "subagent" | "workflow_node";
 export type ToolInterruptMode = "finish" | "abort" | "background";
+export type SubagentToolCapability = "spawn" | "message" | "manage" | "cli";
 
 export interface ToolDefinition {
   name: string;
@@ -30,6 +33,8 @@ export interface ToolDefinition {
   usageHint?: string;
   /** Optional host pricing contract for metered or free tool invocations. */
   pricing?: PricingSpec;
+  /** Optional static subagent capability tag for immutable depth-based leaf trimming (Design 297). */
+  readonly subagentCapability?: SubagentToolCapability;
   /** Optional custom deterministic summary hook for `ProjectedRepresentation`. */
   project?: (args: Record<string, unknown>, result: string | null) => Record<string, unknown> | string | null;
 }
@@ -48,6 +53,7 @@ export interface ToolRuntimeContext {
   readonly assistantSeq: number | null;
   readonly toolCallId: string | null;
   readonly ownerEpoch?: number | null;
+  readonly cancelSeq?: number | null;
   readonly signal?: AbortSignal;
   readonly runtime?: Runtime | null;
   readonly descriptor?: RuntimeDescriptor | null;
@@ -55,6 +61,8 @@ export interface ToolRuntimeContext {
   readonly effectiveTools?: ReadonlySet<string> | null;
   readonly role?: ToolExecutionRole | null;
   readonly config?: AgentLoopConfig | null;
+  readonly hooks?: AgentHooks | null;
+  readonly runtimeEnv?: RuntimeEnv | null;
   readonly bus?: AgentEventBus | null;
   readonly messagedTargets?: Set<string> | null;
 }

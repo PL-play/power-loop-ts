@@ -6,6 +6,7 @@ import type { AgentHooks } from "../core/hooks.js";
 import type { AgentLoopConfig } from "../core/pipeline.js";
 import type { ToolRegistry } from "../core/tools.js";
 import type { LLMService } from "../llm/types.js";
+import type { RuntimeEnv } from "../tools/env.js";
 import type { Runtime } from "./runtime.js";
 
 export interface ExecutionEnvironment {
@@ -14,6 +15,8 @@ export interface ExecutionEnvironment {
   config?: AgentLoopConfig;
   hooks?: AgentHooks;
   bus?: AgentEventBus;
+  /** Active RuntimeEnv (carrying workspaceDir, readOnlyRoots, and FileBackend) for tools in this turn. */
+  runtimeEnv?: RuntimeEnv | null;
   /**
    * Optional pre-finalization hook invoked strictly BEFORE `port.final()` commits the turn
    * (and before `aclose()`). Used for durable workspace flush / dehydrate so a flush failure

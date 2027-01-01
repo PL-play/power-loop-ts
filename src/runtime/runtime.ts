@@ -52,6 +52,7 @@ export class Runtime {
   readonly worker: RuntimeWorker;
   readonly timerBackend: TimerBackend | null;
   readonly timers: TimerRunner | null;
+  readonly hooks: AgentHooks | null;
   readonly definitionLookup: DefinitionLookup | null;
   private closed = false;
 
@@ -92,6 +93,7 @@ export class Runtime {
     this.worker = new RuntimeWorker(this);
     this.client.attachLocalWorker(this.worker, this.fuseLocalSend);
     const timersEnabled = options.timersEnabled ?? true;
+    this.hooks = options.hooks ?? null;
     this.timerBackend = timersEnabled ? (options.timerBackend ?? new StoreTimerBackend(this.store)) : null;
     this.definitionLookup = options.definitionLookup ?? null;
     this.timers = timersEnabled

@@ -10,6 +10,8 @@ import type {
 } from "../canonical/identifiers.js";
 import type { Row } from "../store/db.js";
 import type {
+  AttachSyncWaitResult,
+  PromoteSyncWaitResult,
   Receipt,
   RepairMode,
   RepairResult,
@@ -17,6 +19,7 @@ import type {
   RuntimeInputStore,
   SetLifecycleOptions,
   SetLifecycleResult,
+  SyncWaitRoute,
 } from "../store/runtime_input_store.js";
 import type { SessionStore, StoredMessage } from "../store/session_store.js";
 import { submitWorkflow, type WorkflowRunHandle } from "../workflow/runner.js";
@@ -87,6 +90,7 @@ export class RuntimeClient {
       wake?: boolean;
       kind?: string;
       replyRoute?: { target: TargetRef; result_kind: ResultKind } | null;
+      syncWaitPatch?: SyncWaitRoute | null;
     },
   ): Promise<Receipt> {
     this.requireOpen();
@@ -107,6 +111,7 @@ export class RuntimeClient {
           deadlineMs: options.deadlineMs,
           kind: options.kind,
           replyRoute: options.replyRoute,
+          syncWaitPatch: options.syncWaitPatch,
           canExecute: (desc) => worker.runtime.factory.canExecute(desc),
         });
         if (batch !== null) {
@@ -138,6 +143,31 @@ export class RuntimeClient {
 
   async getResult(ref: InputRef, options: { actor: TrustedActor }): Promise<Result | null> {
     return this.port.getResult(ref, options);
+  }
+
+  async attachSyncWait(
+    childTarget: TargetRef,
+    options: {
+      actor: TrustedActor;
+      parentTarget: TargetRef;
+      parentOwnerEpoch: number;
+      parentCancelSeq: number;
+    },
+  ): Promise<AttachSyncWaitResult> {
+    this.requireOpen();
+    return this.port.attachSyncWait(childTarget, options);
+  }
+
+  async promoteSyncWaitToAsync(
+    childTarget: TargetRef,
+    options: {
+      actor: TrustedActor;
+      expectedMessageId: string;
+      parentTarget?: TargetRef | null;
+    },
+  ): Promise<PromoteSyncWaitResult> {
+    this.requireOpen();
+    return this.port.promoteSyncWaitToAsync(childTarget, options);
   }
 
   async inspect(

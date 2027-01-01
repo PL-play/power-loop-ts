@@ -1,4 +1,5 @@
 export * from "./background_execution.js";
+export * from "./cli_kit.js";
 export * from "./client.js";
 export * from "./definition_lookup.js";
 export * from "./event_subscriptions.js";
@@ -7,6 +8,9 @@ export * from "./managed_effects.js";
 export * from "./runtime.js";
 export * from "./spec.js";
 export * from "./stateful_loop.js";
+export * from "./subagent_cli.js";
+export * from "./subagent_manager.js";
+export * from "./subagent_tools.js";
 export * from "./subagents.js";
 export * from "./timers.js";
 export * from "./wake_transport.js";

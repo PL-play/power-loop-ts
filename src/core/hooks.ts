@@ -1,3 +1,4 @@
+import type { RuntimeDescriptor } from "../canonical/descriptors.js";
 import type { LLMMessage, LLMResponse, LLMTool } from "../llm/types.js";
 
 export const HookPoint = {
@@ -27,6 +28,10 @@ export const HookPoint = {
   SESSION_TAKEOVER: "session_takeover",
   TURN_REPAIR: "turn_repair",
   RESULT_UNDELIVERABLE: "result_undeliverable",
+  SUBAGENT_BEFORE_SPAWN: "subagent.before_spawn",
+  SUBAGENT_SPAWNED: "subagent.spawned",
+  SUBAGENT_SETTLED: "subagent.settled",
+  SUBAGENT_SIGNALED: "subagent.signaled",
 } as const;
 
 export type HookPointName = (typeof HookPoint)[keyof typeof HookPoint] | (string & {});
@@ -158,6 +163,48 @@ export interface TimerFireCtx extends BaseHookCtx {
   postponeS?: number | null;
 }
 
+export interface SubagentBeforeSpawnCtx extends BaseHookCtx {
+  parentSessionId: string;
+  role: string | null;
+  name: string | null;
+  readOnly: boolean;
+  mode: "sync" | "bg";
+  descriptor: RuntimeDescriptor;
+  task: string;
+  rejectReason?: string | null;
+}
+
+export interface SubagentSpawnedCtx extends BaseHookCtx {
+  parentSessionId: string;
+  childSessionId: string;
+  name: string | null;
+  role: string | null;
+  mode: "sync" | "bg";
+  depth: number;
+  readOnly: boolean;
+  newlyCreated: boolean;
+}
+
+export interface SubagentSettledCtx extends BaseHookCtx {
+  parentSessionId: string;
+  childSessionId: string;
+  name: string | null;
+  role: string | null;
+  status: string;
+  degradedToBg: boolean;
+  durationMs: number;
+  rounds: number;
+  errorCode?: string | null;
+}
+
+export interface SubagentSignaledCtx extends BaseHookCtx {
+  action: "send" | "steer" | "kill";
+  fromSessionId: string;
+  toSessionId: string;
+  targetName?: string | null;
+  mode?: "sync" | "bg" | null;
+}
+
 export interface HookContextMap {
   [HookPoint.SESSION_START]: SessionStartCtx;
   [HookPoint.SESSION_END]: SessionEndCtx;
@@ -177,6 +224,10 @@ export interface HookContextMap {
   [HookPoint.MESSAGE_APPEND]: MessageAppendCtx;
   [HookPoint.MEMORY_RECALLED]: MemoryRecalledCtx;
   [HookPoint.TIMER_FIRE]: TimerFireCtx;
+  [HookPoint.SUBAGENT_BEFORE_SPAWN]: SubagentBeforeSpawnCtx;
+  [HookPoint.SUBAGENT_SPAWNED]: SubagentSpawnedCtx;
+  [HookPoint.SUBAGENT_SETTLED]: SubagentSettledCtx;
+  [HookPoint.SUBAGENT_SIGNALED]: SubagentSignaledCtx;
 }
 
 export type HookContextFor<P extends HookPointName> = P extends keyof HookContextMap

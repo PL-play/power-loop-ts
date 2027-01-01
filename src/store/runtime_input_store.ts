@@ -137,6 +137,42 @@ function stripRewakeRouteJson(
   return { changed: true, nextJson: canonicalJson(parsed) };
 }
 
+export interface SyncWaitRoute {
+  message_id: string;
+  parent_owner_epoch: number;
+  parent_cancel_seq: number;
+}
+
+export interface AttachSyncWaitResult {
+  alreadySettled: boolean;
+  inputRef: InputRef | null;
+  latestResult: Result | null;
+  parentHasUnconsumedResult: boolean;
+  state: string;
+  lifecycle: string;
+  sendIndex: number;
+}
+
+export interface PromoteSyncWaitResult {
+  promoted: boolean;
+  settledResult: Result | null;
+  state: string;
+  sendIndex: number;
+}
+
+function parseSyncWaitRoute(raw: unknown): SyncWaitRoute | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.message_id !== "string" || !obj.message_id.trim()) return null;
+  if (typeof obj.parent_owner_epoch !== "number" || !Number.isInteger(obj.parent_owner_epoch)) return null;
+  if (typeof obj.parent_cancel_seq !== "number" || !Number.isInteger(obj.parent_cancel_seq)) return null;
+  return {
+    message_id: obj.message_id,
+    parent_owner_epoch: obj.parent_owner_epoch,
+    parent_cancel_seq: obj.parent_cancel_seq,
+  };
+}
+
 export interface Receipt {
   input_ref: InputRef | null;
   target: TargetRef;
@@ -584,6 +620,11 @@ export class RuntimeInputStore {
       defaultSubscriptions?: readonly EventSubscriptionRecord[];
       maxActiveChildren?: number | null;
       ownerEpoch?: number | null;
+      syncWait?: {
+        parent_owner_epoch: number;
+        parent_cancel_seq: number;
+        message_id?: string;
+      } | null;
     },
   ): Promise<{
     target: TargetRef;
@@ -592,6 +633,7 @@ export class RuntimeInputStore {
     effectiveDescriptor: RuntimeDescriptor;
     depth: number;
     parentDepth: number;
+    executionState: ExecutionState;
   }> {
     this.checkStore(options.parent);
     if (options.actor.session_id !== options.parent.session_id) {
@@ -630,11 +672,18 @@ export class RuntimeInputStore {
       throw new CapacityError();
     }
     const reqHash = requestHash(target, options.body, "normal");
-    const route = {
+    const route: Record<string, unknown> = {
       target: options.parent,
       input_ref: startRef,
       result_kind: resultKind,
     };
+    if (options.syncWait != null) {
+      route.sync_wait = {
+        message_id: options.syncWait.message_id ?? startMid,
+        parent_owner_epoch: Math.trunc(options.syncWait.parent_owner_epoch),
+        parent_cancel_seq: Math.trunc(options.syncWait.parent_cancel_seq),
+      };
+    }
     const now = nowSql(this.db.dialect);
 
     try {
@@ -695,6 +744,7 @@ export class RuntimeInputStore {
             effectiveDescriptor: exDesc,
             depth: asInt(existing.depth),
             parentDepth: asInt(parentRow.depth),
+            executionState: String(existing.execution_state) as ExecutionState,
           };
         }
 
@@ -831,15 +881,24 @@ export class RuntimeInputStore {
           ],
         );
 
-        // Mark has_async_waits on parent's result_route_json so child waiting_continuation works.
+        // Mark has_async_waits on parent's result_route_json ONLY for async spawns (Design 297 §4.1.2).
         const parentRoute = parseOptionalJson(parentRow.result_route_json);
         if (parentRoute) {
-          parentRoute.has_async_waits = true;
-          parentRoute.has_children = true;
-          await tx.execute(`UPDATE ${this.s} SET result_route_json=?,updated_at=${now} WHERE session_id=?`, [
-            canonicalJson(parentRoute),
-            options.parent.session_id,
-          ]);
+          let parentRouteDirty = false;
+          if (!parentRoute.has_children) {
+            parentRoute.has_children = true;
+            parentRouteDirty = true;
+          }
+          if (options.syncWait == null && !parentRoute.has_async_waits) {
+            parentRoute.has_async_waits = true;
+            parentRouteDirty = true;
+          }
+          if (parentRouteDirty) {
+            await tx.execute(`UPDATE ${this.s} SET result_route_json=?,updated_at=${now} WHERE session_id=?`, [
+              canonicalJson(parentRoute),
+              options.parent.session_id,
+            ]);
+          }
         }
 
         return {
@@ -849,6 +908,7 @@ export class RuntimeInputStore {
           effectiveDescriptor,
           depth,
           parentDepth: asInt(parentRow.depth),
+          executionState: "queued",
         };
       });
     } catch (err) {
@@ -868,11 +928,76 @@ export class RuntimeInputStore {
             effectiveDescriptor: exDesc,
             depth: asInt(existing.depth),
             parentDepth: Math.max(0, asInt(existing.depth) - 1),
+            executionState: String(existing.execution_state) as ExecutionState,
           };
         }
       }
       throw err;
     }
+  }
+
+  /**
+   * True when a follow_up_queue row is actively waking, running, or waiting_continuation.
+   * Aware of Schema 18 Python 0-UPDATE fast path where completed rows stay
+   * `status='delivered', terminal_status=NULL` once no longer running that send.
+   */
+  private isQRowActive(qRow: Row | null, execState: string, sendIndex: number): boolean {
+    if (!qRow || qRow.terminal_status != null) return false;
+    const status = String(qRow.status ?? "");
+    if (status === "waiting_continuation") return true;
+    if (status === "pending") return asInt(qRow.wake) === 1;
+    if (status === "delivered") {
+      const dsi = asNullableInt(qRow.delivered_send_index);
+      return execState === "running" && dsi !== null && dsi === sendIndex;
+    }
+    return false;
+  }
+
+  /**
+   * Merge `sync_wait` into an existing session `result_route_json` while holding the session row lock.
+   * Enforces the Single Active Sync Waiter Constraint and preserves all sibling runtime keys
+   * (`has_async_waits`, `has_timers`, `rewake_quota`, etc.).
+   */
+  private async mergeSyncWaitIntoRouteTx(
+    tx: Transaction,
+    sessionId: string,
+    rawRoute: unknown,
+    syncWaitPatch: SyncWaitRoute,
+    replyRoute: { target: TargetRef; result_kind: ResultKind } | null | undefined,
+    fallbackRef: InputRef,
+    execState: string,
+    sendIndex: number,
+  ): Promise<{ route: Record<string, unknown>; routeJson: string }> {
+    const existing = tryParseOptionalJson<Record<string, unknown>>(rawRoute);
+    const route: Record<string, unknown> =
+      existing && typeof existing === "object" && !Array.isArray(existing) ? { ...existing } : {};
+
+    if (replyRoute) {
+      if (!route.target) route.target = replyRoute.target;
+      if (!route.result_kind) route.result_kind = replyRoute.result_kind;
+      if (!route.input_ref) route.input_ref = fallbackRef;
+    }
+
+    const curSw = parseSyncWaitRoute(route.sync_wait);
+    if (curSw && curSw.message_id !== syncWaitPatch.message_id) {
+      const qRow = await tx.fetchone(
+        `SELECT status, wake, terminal_status, delivered_send_index FROM ${this.q} WHERE session_id=? AND item_id=?`,
+        [sessionId, curSw.message_id],
+      );
+      if (this.isQRowActive(qRow, execState, sendIndex)) {
+        throw new RuntimeRequestError(
+          "request_conflict",
+          `session ${sessionId} already has an active synchronous waiter (message_id=${curSw.message_id}); wait for it to finish or send with background=true`,
+        );
+      }
+    }
+
+    route.sync_wait = {
+      message_id: syncWaitPatch.message_id,
+      parent_owner_epoch: Math.trunc(syncWaitPatch.parent_owner_epoch),
+      parent_cancel_seq: Math.trunc(syncWaitPatch.parent_cancel_seq),
+    };
+    return { route, routeJson: canonicalJson(route) };
   }
 
   /** @internal Validate public/internal accept arguments (shared with atomic workflow resume). */
@@ -978,6 +1103,7 @@ export class RuntimeInputStore {
       replyToSessionId?: string | null;
       replyResultKind?: ResultKind | null;
       replyRoute?: { target: TargetRef; result_kind: ResultKind } | null;
+      syncWaitPatch?: SyncWaitRoute | null;
       public?: boolean;
       maxRounds?: number | null;
       meta?: Record<string, unknown> | null;
@@ -988,6 +1114,13 @@ export class RuntimeInputStore {
     const now = nowSql(this.db.dialect);
     const pi = pInt(this.db.dialect);
     const deadlineMs = options.deadlineMs ?? null;
+
+    // Design 297 §4.1.2: when syncWaitPatch is present, take single-row locked RMW merge path
+    // (preserving all sibling runtime keys and enforcing Single Active Sync Waiter);
+    // when syncWaitPatch == null, keep original zero-pre-SELECT fast path (+0 SQL).
+    if (options.syncWaitPatch != null) {
+      return this.acceptWithSyncWait(target, v, options, options.syncWaitPatch, limit, deadlineMs);
+    }
     const replyRouteJson = options.replyRoute
       ? canonicalJson({
           target: options.replyRoute.target,
@@ -1314,6 +1447,180 @@ export class RuntimeInputStore {
     throw new CapacityError();
   }
 
+  private async acceptWithSyncWait(
+    target: TargetRef,
+    v: ReturnType<RuntimeInputStore["validateAcceptArgs"]>,
+    options: {
+      messageId: string;
+      actor: TrustedActor;
+      priority?: Priority;
+      deadlineMs?: number | null;
+      kind?: string;
+      resultKind?: ResultKind | null;
+      wake?: boolean;
+      replyToSessionId?: string | null;
+      replyResultKind?: ResultKind | null;
+      replyRoute?: { target: TargetRef; result_kind: ResultKind } | null;
+      syncWaitPatch?: SyncWaitRoute | null;
+      public?: boolean;
+      maxRounds?: number | null;
+      meta?: Record<string, unknown> | null;
+    },
+    syncWaitPatch: SyncWaitRoute,
+    limit: number,
+    deadlineMs: number | null,
+  ): Promise<Receipt> {
+    if (v.wakeInt === 0) {
+      throw new RuntimeRequestError("invalid_options", "syncWaitPatch cannot be combined with wake=false");
+    }
+    const now = nowSql(this.db.dialect);
+    const effReplyToSid = options.replyRoute?.target.session_id ?? options.replyToSessionId ?? null;
+    const effReplyKind = options.replyRoute?.result_kind ?? options.replyResultKind ?? null;
+    let shouldReopenClosed = false;
+
+    try {
+      const receipt = await this.db.transaction(async (tx) => {
+        // Lock ONLY child session row (no parent lock -> zero deadlock risk).
+        const locked = await lockSessionRow(tx, this.s, target.session_id);
+        if (!locked) throw new RuntimeRequestError("not_found");
+        await this.authorizeRow(tx, locked, options.actor);
+
+        // Idempotent retry check under lock before lifecycle/capacity checks.
+        const existing = await tx.fetchone(
+          `SELECT status,terminal_status,request_hash,result_send_index,delivered_send_index,error_detail ` +
+            `FROM ${this.q} WHERE session_id=? AND item_id=?`,
+          [target.session_id, v.ref.message_id],
+        );
+        if (existing) {
+          if (String(existing.request_hash) !== v.digest) {
+            throw new RuntimeRequestError("request_conflict");
+          }
+          return this.receiptFromRow(v.ref, existing, false);
+        }
+
+        const lc = String(locked.lifecycle);
+        if (lc === "suspended") throw new RuntimeRequestError("session_suspended");
+        if (lc === "closed") {
+          const isDirectParent =
+            options.actor.session_id !== null &&
+            locked.parent_session_id != null &&
+            options.actor.session_id === String(locked.parent_session_id);
+          const lockedRoute = tryParseOptionalJson<Record<string, unknown>>(locked.result_route_json);
+          if (
+            v.wakeInt === 1 &&
+            isDirectParent &&
+            String(locked.session_kind) === "agent" &&
+            parseRewakeQuota(lockedRoute) >= 1
+          ) {
+            shouldReopenClosed = true;
+            return null;
+          }
+          throw new RuntimeRequestError("session_closed");
+        }
+        if (lc !== "open") throw new RuntimeRequestError("session_closed");
+
+        if (deadlineMs !== null) {
+          const dbNowRow = await tx.fetchone(`SELECT ${now} AS db_now`);
+          if (deadlineMs <= asInt(dbNowRow?.db_now)) {
+            throw new RuntimeRequestError("deadline_expired");
+          }
+        }
+        if (
+          asInt(locked.pending_count) >= limit ||
+          asInt(locked.pending_bytes) + v.contentBytes > this.inboxByteLimit
+        ) {
+          throw new CapacityError();
+        }
+
+        const { routeJson } = await this.mergeSyncWaitIntoRouteTx(
+          tx,
+          target.session_id,
+          locked.result_route_json,
+          syncWaitPatch,
+          options.replyRoute,
+          v.ref,
+          String(locked.execution_state),
+          asInt(locked.send_index),
+        );
+
+        const newVer = asInt(locked.inbox_version) + 1;
+        const flipQueued = String(locked.execution_state) === "idle" && v.wakeInt === 1;
+        await tx.execute(
+          `UPDATE ${this.s} SET inbox_version=?,wake_inbox_seq=wake_inbox_seq+?,` +
+            "cancel_by=CASE WHEN ?=1 THEN NULL ELSE cancel_by END," +
+            "wake_pending_count=wake_pending_count+?,pending_count=pending_count+1," +
+            "pending_bytes=pending_bytes+?,result_route_json=?," +
+            "execution_state=CASE WHEN ?=1 THEN 'queued' ELSE execution_state END," +
+            `updated_at=${now} WHERE session_id=?`,
+          [
+            newVer,
+            v.wakeInt,
+            flipQueued ? 1 : 0,
+            v.wakeInt,
+            v.contentBytes,
+            routeJson,
+            flipQueued ? 1 : 0,
+            target.session_id,
+          ],
+        );
+        await tx.execute(
+          `INSERT INTO ${this.q} (` +
+            "session_id,item_id,inbox_version,kind,priority,wake,status," +
+            "reply_to_session_id,reply_result_kind,content_json,content_bytes," +
+            "meta_json,request_hash,result_kind,created_at,expires_at" +
+            `) VALUES (?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,${now},?)`,
+          [
+            target.session_id,
+            v.ref.message_id,
+            newVer,
+            v.kind,
+            v.priority,
+            v.wakeInt,
+            effReplyToSid,
+            effReplyKind,
+            v.content,
+            v.contentBytes,
+            v.metaJson,
+            v.digest,
+            options.resultKind ?? null,
+            deadlineMs,
+          ],
+        );
+        return {
+          input_ref: v.ref,
+          target,
+          message_id: v.ref.message_id,
+          newly_accepted: true,
+          state: "accepted",
+          send_index: null,
+          notification: "not_needed",
+        } satisfies Receipt;
+      });
+      if (receipt !== null) return receipt;
+    } catch (err) {
+      if (err instanceof RuntimeRequestError) throw err;
+      if (isDuplicateKeyError(err)) {
+        const ex = await this.db.fetchone(
+          `SELECT status,terminal_status,request_hash,result_send_index,delivered_send_index,error_detail ` +
+            `FROM ${this.q} WHERE session_id=? AND item_id=?`,
+          [target.session_id, v.ref.message_id],
+        );
+        if (ex) {
+          if (String(ex.request_hash) !== v.digest) {
+            throw new RuntimeRequestError("request_conflict");
+          }
+          return this.receiptFromRow(v.ref, ex, false);
+        }
+      }
+      throw new StoreError(v.ref, err instanceof Error ? err.message : String(err));
+    }
+
+    if (shouldReopenClosed) {
+      return this.acceptReopenClosedChild(target, v, options, limit, deadlineMs);
+    }
+    throw new CapacityError();
+  }
+
   private async acceptReopenClosedChild(
     target: TargetRef,
     v: ReturnType<RuntimeInputStore["validateAcceptArgs"]>,
@@ -1327,6 +1634,8 @@ export class RuntimeInputStore {
       wake?: boolean;
       replyToSessionId?: string | null;
       replyResultKind?: ResultKind | null;
+      replyRoute?: { target: TargetRef; result_kind: ResultKind } | null;
+      syncWaitPatch?: SyncWaitRoute | null;
       public?: boolean;
       maxRounds?: number | null;
       meta?: Record<string, unknown> | null;
@@ -1382,13 +1691,29 @@ export class RuntimeInputStore {
             ) {
               throw new CapacityError();
             }
+            let routeSetSql = "";
+            const routeParams: (string | number | null)[] = [];
+            if (options.syncWaitPatch != null) {
+              const merged = await this.mergeSyncWaitIntoRouteTx(
+                tx,
+                target.session_id,
+                locked.result_route_json,
+                options.syncWaitPatch,
+                options.replyRoute,
+                v.ref,
+                String(locked.execution_state),
+                asInt(locked.send_index),
+              );
+              routeSetSql = "result_route_json=?,";
+              routeParams.push(merged.routeJson);
+            }
             const newVer = asInt(locked.inbox_version) + 1;
             const flipQueued = String(locked.execution_state) === "idle" && v.wakeInt === 1;
             await tx.execute(
               `UPDATE ${this.s} SET inbox_version=?,wake_inbox_seq=wake_inbox_seq+?,` +
                 "cancel_by=CASE WHEN ?=1 THEN NULL ELSE cancel_by END," +
                 "wake_pending_count=wake_pending_count+?,pending_count=pending_count+1," +
-                "pending_bytes=pending_bytes+?," +
+                `pending_bytes=pending_bytes+?,${routeSetSql}` +
                 "execution_state=CASE WHEN ?=1 THEN 'queued' ELSE execution_state END," +
                 `updated_at=${now} WHERE session_id=?`,
               [
@@ -1397,6 +1722,7 @@ export class RuntimeInputStore {
                 flipQueued ? 1 : 0,
                 v.wakeInt,
                 v.contentBytes,
+                ...routeParams,
                 flipQueued ? 1 : 0,
                 target.session_id,
               ],
@@ -1475,6 +1801,20 @@ export class RuntimeInputStore {
           if (nextQuota > 0) {
             route.rewake_quota = nextQuota;
           }
+          let finalRouteJson = canonicalJson(route);
+          if (options.syncWaitPatch != null) {
+            const merged = await this.mergeSyncWaitIntoRouteTx(
+              tx,
+              target.session_id,
+              finalRouteJson,
+              options.syncWaitPatch,
+              options.replyRoute,
+              v.ref,
+              String(locked.execution_state),
+              asInt(locked.send_index),
+            );
+            finalRouteJson = merged.routeJson;
+          }
 
           // Promote next_descriptor_json ?? descriptor_json with lazy TTL pruning of expired subscriptions
           // (never re-merging parentSubs so single-child unsubscribe never resurrects).
@@ -1498,7 +1838,7 @@ export class RuntimeInputStore {
               "pending_bytes=pending_bytes+?,result_route_json=?," +
               "descriptor_json=?,descriptor_hash=?,next_descriptor_json=NULL,next_descriptor_hash=NULL," +
               `updated_at=${now} WHERE session_id=? AND lifecycle='closed' AND execution_state='idle'`,
-            [newVer, v.contentBytes, canonicalJson(route), finalDescJson, finalDescHash, target.session_id],
+            [newVer, v.contentBytes, finalRouteJson, finalDescJson, finalDescHash, target.session_id],
           );
           if (updated !== 1) {
             throw new RuntimeRequestError("session_closed");
@@ -1572,6 +1912,7 @@ export class RuntimeInputStore {
       deadlineMs?: number | null;
       kind?: string;
       replyRoute?: { target: TargetRef; result_kind: ResultKind } | null;
+      syncWaitPatch?: SyncWaitRoute | null;
       public?: boolean;
       canExecute?: (descriptor: RuntimeDescriptor) => boolean;
     },
@@ -1586,6 +1927,13 @@ export class RuntimeInputStore {
     const now = nowSql(this.db.dialect);
     const pi = pInt(this.db.dialect);
     const deadlineMs = options.deadlineMs ?? null;
+
+    // Design 297 §4.1.2: when syncWaitPatch is present, take single-row locked RMW merge path
+    // so fuseLocalSend atomically merges `sync_wait` + claims in one tx (eliminating overwrite/fuse races),
+    // while keeping syncWaitPatch == null on the original zero-pre-SELECT fast path (+0 SQL).
+    if (options.syncWaitPatch != null) {
+      return this.acceptAndClaimWithSyncWait(target, body, v, options, options.syncWaitPatch, ttlS, ttlMs, deadlineMs);
+    }
     const replyRouteJson = options.replyRoute
       ? canonicalJson({
           target: options.replyRoute.target,
@@ -1799,6 +2147,223 @@ export class RuntimeInputStore {
     } catch (err) {
       if (err instanceof Error && err.message === "__PL_CANNOT_EXECUTE_FUSE__") {
         // Rolled back cleanly; fall through to standard accept() so another capable worker claims it.
+        const receipt = await this.accept(target, body, options);
+        return { receipt, batch: null };
+      }
+      if (err instanceof RuntimeRequestError) throw err;
+      if (isDuplicateKeyError(err)) {
+        const ex = await this.db.fetchone(
+          `SELECT status,terminal_status,request_hash,result_send_index,delivered_send_index,error_detail ` +
+            `FROM ${this.q} WHERE session_id=? AND item_id=?`,
+          [target.session_id, v.ref.message_id],
+        );
+        if (ex) {
+          if (String(ex.request_hash) !== v.digest) {
+            throw new RuntimeRequestError("request_conflict");
+          }
+          return { receipt: this.receiptFromRow(v.ref, ex, false), batch: null };
+        }
+      }
+      throw new StoreError(v.ref, err instanceof Error ? err.message : String(err));
+    }
+
+    if (fused !== null) return fused;
+    const receipt = await this.accept(target, body, options);
+    const batch = receipt.newly_accepted
+      ? await this.claim(target, {
+          nodeId: options.nodeId,
+          bootId: options.bootId,
+          ttlS,
+          canExecute: options.canExecute,
+        })
+      : null;
+    if (batch) {
+      receipt.state = "running";
+      receipt.send_index = batch.sendIndex;
+    }
+    return { receipt, batch };
+  }
+
+  private async acceptAndClaimWithSyncWait(
+    target: TargetRef,
+    body: unknown,
+    v: ReturnType<RuntimeInputStore["validateAcceptArgs"]>,
+    options: {
+      messageId: string;
+      actor: TrustedActor;
+      nodeId: string;
+      bootId: string;
+      ttlS?: number;
+      priority?: Priority;
+      deadlineMs?: number | null;
+      kind?: string;
+      replyRoute?: { target: TargetRef; result_kind: ResultKind } | null;
+      syncWaitPatch?: SyncWaitRoute | null;
+      public?: boolean;
+      canExecute?: (descriptor: RuntimeDescriptor) => boolean;
+    },
+    syncWaitPatch: SyncWaitRoute,
+    ttlS: number,
+    ttlMs: number,
+    deadlineMs: number | null,
+  ): Promise<{ receipt: Receipt; batch: ClaimedBatch | null }> {
+    if (v.wakeInt === 0) {
+      throw new RuntimeRequestError("invalid_options", "syncWaitPatch cannot be combined with wake=false");
+    }
+    const now = nowSql(this.db.dialect);
+    const effReplyToSid = options.replyRoute?.target.session_id ?? null;
+    const effReplyKind = options.replyRoute?.result_kind ?? null;
+
+    let fused: { receipt: Receipt; batch: ClaimedBatch } | null = null;
+    try {
+      fused = await this.db.transaction(async (tx) => {
+        const srow = await lockSessionRow(tx, this.s, target.session_id);
+        if (!srow) return null;
+        await this.authorizeRow(tx, srow, options.actor);
+        if (deadlineMs !== null) {
+          const dbNowRow = await tx.fetchone(`SELECT ${now} AS db_now`);
+          if (deadlineMs <= asInt(dbNowRow?.db_now)) {
+            return null;
+          }
+        }
+        if (
+          String(srow.lifecycle) !== "open" ||
+          String(srow.execution_state) !== "idle" ||
+          asInt(srow.pending_count) !== 0
+        ) {
+          return null;
+        }
+
+        const effDescJson =
+          srow.next_descriptor_json != null
+            ? String(srow.next_descriptor_json)
+            : String(srow.descriptor_json);
+        const parsedDesc = validateRuntimeDescriptor(JSON.parse(effDescJson) as Record<string, unknown>);
+        if (options.canExecute && !options.canExecute(parsedDesc)) {
+          throw new Error("__PL_CANNOT_EXECUTE_FUSE__");
+        }
+        const effDescHash =
+          srow.next_descriptor_hash != null
+            ? String(srow.next_descriptor_hash)
+            : String(srow.descriptor_hash);
+
+        const { route, routeJson } = await this.mergeSyncWaitIntoRouteTx(
+          tx,
+          target.session_id,
+          srow.result_route_json,
+          syncWaitPatch,
+          options.replyRoute,
+          v.ref,
+          String(srow.execution_state),
+          asInt(srow.send_index),
+        );
+
+        const sendIndex = asInt(srow.send_index) + 1;
+        const userSeq = asInt(srow.next_seq);
+        const nextSeq = String(srow.session_kind) === "workflow_driver" ? userSeq : userSeq + 1;
+        const ownerEpoch = asInt(srow.owner_epoch) + 1;
+        const newInboxVer = asInt(srow.inbox_version) + 1;
+
+        await tx.execute(
+          `UPDATE ${this.s} SET execution_state='running',owner_node_id=?,owner_boot_id=?,` +
+            `owner_lease_until_ms=${now}+?,owner_epoch=?,send_index=?,next_seq=?,` +
+            "inbox_version=?,wake_inbox_seq=wake_inbox_seq+1,cancel_by=NULL,cancel_reason=NULL," +
+            "result_route_json=?," +
+            "descriptor_json=?,descriptor_hash=?,next_descriptor_json=NULL,next_descriptor_hash=NULL," +
+            `updated_at=${now} WHERE session_id=?`,
+          [
+            options.nodeId,
+            options.bootId,
+            ttlMs,
+            ownerEpoch,
+            sendIndex,
+            nextSeq,
+            newInboxVer,
+            routeJson,
+            effDescJson,
+            effDescHash,
+            target.session_id,
+          ],
+        );
+
+        await tx.execute(
+          `INSERT INTO ${this.q} (` +
+            "session_id,item_id,inbox_version,kind,priority,wake,status," +
+            "reply_to_session_id,reply_result_kind,content_json,content_bytes,meta_json,request_hash," +
+            "created_at,expires_at,delivered_at,delivered_seq,delivered_send_index" +
+            `) VALUES (?,?,?,?,?,1,'delivered',?,?,?,?,?,?,${now},?,${now},?,?)`,
+          [
+            target.session_id,
+            v.ref.message_id,
+            newInboxVer,
+            v.kind,
+            v.priority,
+            effReplyToSid,
+            effReplyKind,
+            v.content,
+            v.contentBytes,
+            v.metaJson,
+            v.digest,
+            deadlineMs,
+            userSeq,
+            sendIndex,
+          ],
+        );
+
+        const isMm = isTrustedMultimodalArray(body);
+        const mergedUserText = typeof body === "string" ? body : v.content;
+        if (String(srow.session_kind) !== "workflow_driver") {
+          await this.store.appendMessage(
+            target.session_id,
+            {
+              seq: userSeq,
+              role: "user",
+              content: mergedUserText,
+              meta: isMm ? { content_encoding: "json" } : null,
+              sendIndex,
+            },
+            tx,
+          );
+        }
+
+        const receipt: Receipt = {
+          input_ref: v.ref,
+          target,
+          message_id: v.ref.message_id,
+          newly_accepted: true,
+          state: "running",
+          send_index: sendIndex,
+          notification: "not_needed",
+        };
+        const batch: ClaimedBatch = {
+          target,
+          sendIndex,
+          messageSeq: userSeq,
+          inputRefs: [v.ref],
+          ownerEpoch,
+          ownerNodeId: options.nodeId,
+          ownerBootId: options.bootId,
+          descriptor: parsedDesc,
+          tenantId: String(srow.tenant_id),
+          principalId: String(srow.principal_id),
+          parentSessionId: srow.parent_session_id == null ? null : String(srow.parent_session_id),
+          rootSessionId: String(srow.root_session_id),
+          depth: asInt(srow.depth),
+          startInputMessageId:
+            srow.start_input_message_id == null ? null : String(srow.start_input_message_id),
+          resultRoute: route,
+          foldStatsJson: srow.fold_stats_json == null ? null : String(srow.fold_stats_json),
+          inboxVersion: newInboxVer,
+          cancelSeq: asInt(srow.cancel_seq),
+          isReclaimed: false,
+          mergedUserText,
+          ...(isMm ? { mergedUserContent: body } : {}),
+          absorbedParentMsgSeq: isParentAgentMessage(v.kind, v.ref.message_id) ? userSeq : null,
+        };
+        return { receipt, batch };
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === "__PL_CANNOT_EXECUTE_FUSE__") {
         const receipt = await this.accept(target, body, options);
         return { receipt, batch: null };
       }
@@ -2791,12 +3356,79 @@ export class RuntimeInputStore {
           }
         }
 
+        // Design 297 §4.1.2: Zero-DDL sync_wait suppression & six-part parent liveness guard.
+        // Guard 1: When awaitingContinuation === true, settledIds = ∅ -> MUST skip the entire
+        // sync_wait matching/cleanup branch and preserve route.sync_wait intact.
+        // Guard 2: Normal async children have route.sync_wait == null -> 0 extra SQL.
+        let suppressParentDelivery = false;
+        let preLockedParentRow: Row | null | undefined;
+        if (!awaitingContinuation && route !== null && Object.hasOwn(route, "sync_wait") && route.sync_wait != null) {
+          const sw = parseSyncWaitRoute(route.sync_wait);
+          if (!sw) {
+            delete route.sync_wait;
+            routeDirty = true;
+          } else {
+            const settledIds = new Set<string>(batch.inputRefs.map((r) => r.message_id));
+            const waitingContRows = await tx.fetchall(
+              `SELECT item_id FROM ${this.q} ` +
+                "WHERE session_id=? AND status='waiting_continuation' AND terminal_status IS NULL",
+              [sid],
+            );
+            for (const wr of waitingContRows) {
+              settledIds.add(String(wr.item_id));
+            }
+
+            if (settledIds.has(sw.message_id)) {
+              // This round settles sw.message_id -> always clear sync_wait.
+              delete route.sync_wait;
+              routeDirty = true;
+              if (deliverToParent && routeTarget && routeResultKind && routeInputRef) {
+                // Deep-first lock order: child row is already locked; lock parent row second.
+                preLockedParentRow = await lockSessionRow(tx, this.s, routeTarget.session_id);
+                const dbNowRow = await tx.fetchone(`SELECT ${now} AS db_now`);
+                const dbNow = asInt(dbNowRow?.db_now, Date.now());
+                const parentAlive =
+                  preLockedParentRow !== null &&
+                  String(preLockedParentRow.lifecycle) === "open" &&
+                  String(preLockedParentRow.execution_state) === "running" &&
+                  asInt(preLockedParentRow.owner_epoch) === sw.parent_owner_epoch &&
+                  asInt(preLockedParentRow.owner_lease_until_ms) > dbNow &&
+                  asInt(preLockedParentRow.cancel_seq) === sw.parent_cancel_seq;
+                if (parentAlive) {
+                  suppressParentDelivery = true;
+                }
+              }
+            } else {
+              // Check whether sw.message_id belongs to a queued subsequent waking synchronous request.
+              const swRow = await tx.fetchone(
+                `SELECT status, wake, terminal_status, delivered_send_index FROM ${this.q} WHERE session_id=? AND item_id=?`,
+                [sid, sw.message_id],
+              );
+              const swStillActive = this.isQRowActive(swRow, "idle", batch.sendIndex);
+              if (!swStillActive) {
+                delete route.sync_wait;
+                routeDirty = true;
+              }
+            }
+          }
+        }
+
         // Atomic parent result delivery (same transaction!)
         let deliveredRef: InputRef | null = null;
         let deliveryError: string | null = null;
-        if (!awaitingContinuation && deliverToParent && routeTarget && routeResultKind && routeInputRef) {
+        if (
+          !awaitingContinuation &&
+          !suppressParentDelivery &&
+          deliverToParent &&
+          routeTarget &&
+          routeResultKind &&
+          routeInputRef
+        ) {
           const resItemId = resultMessageId(batch.target, routeInputRef, batch.sendIndex, routeResultKind);
-          const parentRow = await lockSessionRow(tx, this.s, routeTarget.session_id);
+          const parentRow =
+            preLockedParentRow !== undefined
+              ? preLockedParentRow
+              : await lockSessionRow(tx, this.s, routeTarget.session_id);
           const parentLc = parentRow ? String(parentRow.lifecycle) : "";
           if (
             parentRow &&
@@ -2883,7 +3515,7 @@ export class RuntimeInputStore {
             deliveryError = "parent_session_unavailable";
             autoClosed = false;
           }
-        } else {
+        } else if (!suppressParentDelivery) {
           autoClosed = false;
         }
 
@@ -3977,29 +4609,7 @@ export class RuntimeInputStore {
     throw new StoreError("setLifecycle failed after deadlock retries");
   }
 
-  async getResult(ref: InputRef, options: { actor: TrustedActor }): Promise<Result | null> {
-    this.checkStore(ref);
-    const row = await this.db.fetchone(
-      `SELECT s.session_id,s.tenant_id,s.principal_id,s.parent_session_id,` +
-        "s.session_kind,s.execution_state,s.send_index,s.start_input_message_id," +
-        "q.item_id AS input_item_id,q.status AS input_status," +
-        "q.terminal_status AS input_terminal_status,q.result_seq AS input_result_seq," +
-        "q.result_send_index AS input_result_send_index,q.delivered_send_index AS input_delivered_send_index," +
-        "q.result_json AS input_result_json,q.error_code AS input_error_code," +
-        "q.error_detail AS input_error_detail,q.result_delivery_error AS input_result_delivery_error," +
-        "q.cancel_by AS input_cancel_by," +
-        "m.seq AS message_seq,m.content AS message_content,m.meta_json AS message_meta_json " +
-        `FROM ${this.s} s LEFT JOIN ${this.q} q ON q.session_id=s.session_id AND q.item_id=? ` +
-        `LEFT JOIN ${this.m} m ON m.session_id=s.session_id AND m.seq=COALESCE(` +
-        `q.result_seq,(SELECT MAX(m2.seq) FROM ${this.m} m2 ` +
-        "WHERE m2.session_id=s.session_id AND m2.send_index=q.delivered_send_index AND m2.role='assistant')) " +
-        "WHERE s.session_id=?",
-      [ref.message_id, ref.session_id],
-    );
-    if (!row) throw new RuntimeRequestError("not_found");
-    await this.authorizeRow(this.db, row, options.actor);
-    if (row.input_item_id == null) throw new RuntimeRequestError("not_found");
-
+  private parseResultFromJoinedRow(ref: InputRef, row: Row): Result | null {
     let terminal: TerminalStatus | null =
       row.input_terminal_status == null ? null : (String(row.input_terminal_status) as TerminalStatus);
     let resultSeq = asNullableInt(row.input_result_seq);
@@ -4062,6 +4672,264 @@ export class RuntimeInputStore {
       cancel_by: row.input_cancel_by == null ? null : String(row.input_cancel_by),
       rounds,
     };
+  }
+
+  private async fetchResultJoinedRow(reader: SqlExecutor, ref: InputRef): Promise<Row | null> {
+    return reader.fetchone(
+      `SELECT s.session_id,s.tenant_id,s.principal_id,s.parent_session_id,` +
+        "s.session_kind,s.execution_state,s.send_index,s.start_input_message_id," +
+        "q.item_id AS input_item_id,q.status AS input_status," +
+        "q.terminal_status AS input_terminal_status,q.result_seq AS input_result_seq," +
+        "q.result_send_index AS input_result_send_index,q.delivered_send_index AS input_delivered_send_index," +
+        "q.result_json AS input_result_json,q.error_code AS input_error_code," +
+        "q.error_detail AS input_error_detail,q.result_delivery_error AS input_result_delivery_error," +
+        "q.cancel_by AS input_cancel_by," +
+        "m.seq AS message_seq,m.content AS message_content,m.meta_json AS message_meta_json " +
+        `FROM ${this.s} s LEFT JOIN ${this.q} q ON q.session_id=s.session_id AND q.item_id=? ` +
+        `LEFT JOIN ${this.m} m ON m.session_id=s.session_id AND m.seq=COALESCE(` +
+        `q.result_seq,(SELECT MAX(m2.seq) FROM ${this.m} m2 ` +
+        "WHERE m2.session_id=s.session_id AND m2.send_index=q.delivered_send_index AND m2.role='assistant')) " +
+        "WHERE s.session_id=?",
+      [ref.message_id, ref.session_id],
+    );
+  }
+
+  async getResult(ref: InputRef, options: { actor: TrustedActor }): Promise<Result | null> {
+    this.checkStore(ref);
+    const row = await this.fetchResultJoinedRow(this.db, ref);
+    if (!row) throw new RuntimeRequestError("not_found");
+    await this.authorizeRow(this.db, row, options.actor);
+    if (row.input_item_id == null) throw new RuntimeRequestError("not_found");
+    return this.parseResultFromJoinedRow(ref, row);
+  }
+
+  /**
+   * Design 297 §4.1.2 Invariant 3: Atomically attach `sync_wait` onto a child's latest non-terminal
+   * `follow_up_queue` row for `wait(targets)`, or report `alreadySettled: true` with the latest
+   * settled output if the child is already idle/terminal.
+   */
+  async attachSyncWait(
+    childTarget: TargetRef,
+    options: {
+      actor: TrustedActor;
+      parentTarget: TargetRef;
+      parentOwnerEpoch: number;
+      parentCancelSeq: number;
+    },
+  ): Promise<AttachSyncWaitResult> {
+    this.checkStore(childTarget);
+    this.checkStore(options.parentTarget);
+    const now = nowSql(this.db.dialect);
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        return await this.db.transaction(async (tx) => {
+          const childRow = await lockSessionRow(tx, this.s, childTarget.session_id);
+          if (!childRow) throw new RuntimeRequestError("not_found");
+          await this.authorizeRow(tx, childRow, options.actor);
+
+          const execState = String(childRow.execution_state);
+          const curSi = asInt(childRow.send_index);
+
+          // Only select actively waking / in-flight / waiting_continuation inputs; NEVER bind to
+          // passive wake=0 sub_evt rows OR already-completed Schema 18 0-UPDATE delivered rows.
+          const activeRow = await tx.fetchone(
+            `SELECT item_id FROM ${this.q} ` +
+              "WHERE session_id=? AND terminal_status IS NULL AND (" +
+              "status='waiting_continuation' " +
+              "OR (status='pending' AND wake=1) " +
+              "OR (status='delivered' AND ?='running' AND delivered_send_index=?)" +
+              ") ORDER BY id DESC LIMIT 1",
+            [childTarget.session_id, execState, curSi],
+          );
+
+          if (activeRow) {
+            const itemId = String(activeRow.item_id);
+            const inputRef = createInputRef(childTarget.store_id, childTarget.session_id, itemId);
+            const { routeJson } = await this.mergeSyncWaitIntoRouteTx(
+              tx,
+              childTarget.session_id,
+              childRow.result_route_json,
+              {
+                message_id: itemId,
+                parent_owner_epoch: Math.trunc(options.parentOwnerEpoch),
+                parent_cancel_seq: Math.trunc(options.parentCancelSeq),
+              },
+              { target: options.parentTarget, result_kind: "agent_result" },
+              inputRef,
+              execState,
+              curSi,
+            );
+            await tx.execute(
+              `UPDATE ${this.s} SET result_route_json=?,updated_at=${now} WHERE session_id=?`,
+              [routeJson, childTarget.session_id],
+            );
+            return {
+              alreadySettled: false,
+              inputRef,
+              latestResult: null,
+              parentHasUnconsumedResult: false,
+              state: execState,
+              lifecycle: String(childRow.lifecycle),
+              sendIndex: curSi,
+            };
+          }
+
+          // Child has no active non-terminal input: fetch latest delivered/settled round's result
+          // (excluding passive pending wake=0 rows and voided rows; including Schema 18 0-UPDATE completed delivered rows).
+          const lastRow = await tx.fetchone(
+            `SELECT item_id, result_send_index, delivered_send_index FROM ${this.q} ` +
+              "WHERE session_id=? AND status='delivered' AND (" +
+              "terminal_status IS NOT NULL " +
+              "OR (delivered_send_index IS NOT NULL AND delivered_send_index<=? " +
+              "AND NOT (?='running' AND delivered_send_index=?))" +
+              ") ORDER BY id DESC LIMIT 1",
+            [childTarget.session_id, curSi, execState, curSi],
+          );
+          let latestResult: Result | null = null;
+          let parentHasUnconsumedResult = false;
+          if (lastRow) {
+            const lastRef = createInputRef(
+              childTarget.store_id,
+              childTarget.session_id,
+              String(lastRow.item_id),
+            );
+            const joined = await this.fetchResultJoinedRow(tx, lastRef);
+            if (joined && joined.input_item_id != null) {
+              latestResult = this.parseResultFromJoinedRow(lastRef, joined);
+            }
+            const route = tryParseOptionalJson<Record<string, unknown>>(childRow.result_route_json);
+            const routeInputRef = route?.input_ref as InputRef | undefined;
+            const resSendIdx =
+              latestResult?.send_index ??
+              asNullableInt(lastRow.result_send_index) ??
+              asNullableInt(lastRow.delivered_send_index);
+            if (routeInputRef && resSendIdx != null) {
+              const resItemId = resultMessageId(childTarget, routeInputRef, resSendIdx, "agent_result");
+              const pRes = await tx.fetchone(
+                `SELECT 1 AS present FROM ${this.q} ` +
+                  "WHERE session_id=? AND item_id=? AND status='pending' LIMIT 1",
+                [options.parentTarget.session_id, resItemId],
+              );
+              parentHasUnconsumedResult = pRes !== null;
+            }
+          }
+
+          return {
+            alreadySettled: true,
+            inputRef: latestResult?.input_ref ?? null,
+            latestResult,
+            parentHasUnconsumedResult,
+            state: String(childRow.execution_state),
+            lifecycle: String(childRow.lifecycle),
+            sendIndex: asInt(childRow.send_index),
+          };
+        });
+      } catch (err) {
+        if (isDeadlockError(err) && attempt < 3) continue;
+        throw err;
+      }
+    }
+    throw new RuntimeRequestError("store_commit_unknown", "attachSyncWait exhausted deadlock retries");
+  }
+
+  /**
+   * Design 297 §4.1.2 Invariant 3: Atomic timeout/fallback demotion from sync wait to async background
+   * notification, strictly obeying deep-first lock order (child row first, non-root parent row second)
+   * so AB-BA deadlocks with `final()` are impossible.
+   *
+   * - Branch A (already terminal in any Schema 18 terminal status: completed/failed/cancelled/interrupted):
+   *   returns `{ promoted: false, settledResult }` so results are NEVER lost.
+   * - Branch B (still pending/delivered/waiting_continuation):
+   *   clears matching `result_route_json.sync_wait` and sets `has_async_waits=true` on non-root parent,
+   *   returning `{ promoted: true, settledResult: null }`.
+   */
+  async promoteSyncWaitToAsync(
+    childTarget: TargetRef,
+    options: {
+      actor: TrustedActor;
+      expectedMessageId: string;
+      parentTarget?: TargetRef | null;
+    },
+  ): Promise<PromoteSyncWaitResult> {
+    this.checkStore(childTarget);
+    if (options.parentTarget) this.checkStore(options.parentTarget);
+    const now = nowSql(this.db.dialect);
+    const expectedRef = createInputRef(childTarget.store_id, childTarget.session_id, options.expectedMessageId);
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        return await this.db.transaction(async (tx) => {
+          // Deep-first lock order: ALWAYS lock child session row first.
+          const childRow = await lockSessionRow(tx, this.s, childTarget.session_id);
+          if (!childRow) throw new RuntimeRequestError("not_found");
+          await this.authorizeRow(tx, childRow, options.actor);
+
+          const joined = await this.fetchResultJoinedRow(tx, expectedRef);
+          const settledResult =
+            joined && joined.input_item_id != null ? this.parseResultFromJoinedRow(expectedRef, joined) : null;
+
+          const route = tryParseOptionalJson<Record<string, unknown>>(childRow.result_route_json);
+          const curSw = route ? parseSyncWaitRoute(route.sync_wait) : null;
+          const swMatches = curSw !== null && curSw.message_id === options.expectedMessageId;
+
+          if (settledResult !== null) {
+            // Branch A: microsecond-race already settled (covers completed/failed/cancelled/interrupted).
+            if (route && swMatches) {
+              delete route.sync_wait;
+              await tx.execute(
+                `UPDATE ${this.s} SET result_route_json=?,updated_at=${now} WHERE session_id=?`,
+                [canonicalJson(route), childTarget.session_id],
+              );
+            }
+            return {
+              promoted: false,
+              settledResult,
+              state: String(childRow.execution_state),
+              sendIndex: asInt(childRow.send_index),
+            };
+          }
+
+          // Branch B: still active -> clear sync_wait on child so final() delivers asynchronously to parent.
+          if (route && swMatches) {
+            delete route.sync_wait;
+            await tx.execute(
+              `UPDATE ${this.s} SET result_route_json=?,updated_at=${now} WHERE session_id=?`,
+              [canonicalJson(route), childTarget.session_id],
+            );
+          }
+
+          // Lock parent row SECOND (only for non-root parents that hold a result_route_json).
+          const parentSid =
+            options.parentTarget?.session_id ??
+            (childRow.parent_session_id == null ? null : String(childRow.parent_session_id));
+          if (parentSid) {
+            const parentRow = await lockSessionRow(tx, this.s, parentSid);
+            if (parentRow && parentRow.parent_session_id != null && parentRow.result_route_json != null) {
+              const parentRoute = tryParseOptionalJson<Record<string, unknown>>(parentRow.result_route_json);
+              if (parentRoute && !parentRoute.has_async_waits) {
+                parentRoute.has_async_waits = true;
+                await tx.execute(
+                  `UPDATE ${this.s} SET result_route_json=?,updated_at=${now} WHERE session_id=?`,
+                  [canonicalJson(parentRoute), parentSid],
+                );
+              }
+            }
+          }
+
+          return {
+            promoted: true,
+            settledResult: null,
+            state: String(childRow.execution_state),
+            sendIndex: asInt(childRow.send_index),
+          };
+        });
+      } catch (err) {
+        if (isDeadlockError(err) && attempt < 3) continue;
+        throw err;
+      }
+    }
+    throw new RuntimeRequestError("store_commit_unknown", "promoteSyncWaitToAsync exhausted deadlock retries");
   }
 
   /**
