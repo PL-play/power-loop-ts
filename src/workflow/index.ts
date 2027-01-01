@@ -3,4 +3,7 @@ export * from "./journal.js";
 export * from "./runner.js";
 export * from "./spec.js";
 export * from "./tool.js";
+export * from "./workflow_cli.js";
+export * from "./workflow_manager.js";
+export * from "./workflow_tools.js";
 export * from "./yaml.js";

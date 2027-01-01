@@ -12,6 +12,7 @@ import type { AgentLoopConfig } from "./pipeline.js";
 export type ToolExecutionRole = "main" | "subagent" | "workflow_node";
 export type ToolInterruptMode = "finish" | "abort" | "background";
 export type SubagentToolCapability = "spawn" | "message" | "manage" | "cli";
+export type WorkflowToolCapability = "run" | "message" | "manage" | "cli";
 
 export interface ToolDefinition {
   name: string;
@@ -35,6 +36,8 @@ export interface ToolDefinition {
   pricing?: PricingSpec;
   /** Optional static subagent capability tag for immutable depth-based leaf trimming (Design 297). */
   readonly subagentCapability?: SubagentToolCapability;
+  /** Optional static workflow capability tag for leaf / workflow_node trimming (Design 299). */
+  readonly workflowCapability?: WorkflowToolCapability;
   /** Optional custom deterministic summary hook for `ProjectedRepresentation`. */
   project?: (args: Record<string, unknown>, result: string | null) => Record<string, unknown> | string | null;
 }

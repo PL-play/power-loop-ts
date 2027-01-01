@@ -183,6 +183,7 @@ export interface Receipt {
   notification: string;
   reason?: string | null;
   cancelled_running_session_ids?: string[];
+  voided_workflow_driver_ids?: string[];
 }
 
 export interface Result {
@@ -222,6 +223,8 @@ export interface ClaimedBatch {
   cancelSeq: number;
   isReclaimed: boolean;
   mergedUserText: string;
+  /** Structured per-item metadata for claimed follow_up_queue rows (0 extra SQL; avoids merged-text ambiguity). */
+  claimedInputs?: readonly { ref: InputRef; kind: string; contentJson: string }[];
   /** Structured multimodal content blocks when inbox body was explicitly supplied as a trusted block array. */
   mergedUserContent?: Record<string, unknown>[];
   /** Design 291: message seq of the latest parent->child message_agent absorbed in this batch. */
@@ -894,10 +897,10 @@ export class RuntimeInputStore {
             parentRouteDirty = true;
           }
           if (parentRouteDirty) {
-            await tx.execute(`UPDATE ${this.s} SET result_route_json=?,updated_at=${now} WHERE session_id=?`, [
-              canonicalJson(parentRoute),
-              options.parent.session_id,
-            ]);
+            await tx.execute(
+              `UPDATE ${this.s} SET result_route_json=?,updated_at=${now} WHERE session_id=?`,
+              [canonicalJson(parentRoute), options.parent.session_id],
+            );
           }
         }
 
@@ -954,11 +957,11 @@ export class RuntimeInputStore {
   }
 
   /**
-   * Merge `sync_wait` into an existing session `result_route_json` while holding the session row lock.
+   * @internal Merge `sync_wait` into an existing session `result_route_json` while holding the session row lock.
    * Enforces the Single Active Sync Waiter Constraint and preserves all sibling runtime keys
    * (`has_async_waits`, `has_timers`, `rewake_quota`, etc.).
    */
-  private async mergeSyncWaitIntoRouteTx(
+  async mergeSyncWaitIntoRouteTx(
     tx: Transaction,
     sessionId: string,
     rawRoute: unknown,
@@ -1932,7 +1935,16 @@ export class RuntimeInputStore {
     // so fuseLocalSend atomically merges `sync_wait` + claims in one tx (eliminating overwrite/fuse races),
     // while keeping syncWaitPatch == null on the original zero-pre-SELECT fast path (+0 SQL).
     if (options.syncWaitPatch != null) {
-      return this.acceptAndClaimWithSyncWait(target, body, v, options, options.syncWaitPatch, ttlS, ttlMs, deadlineMs);
+      return this.acceptAndClaimWithSyncWait(
+        target,
+        body,
+        v,
+        options,
+        options.syncWaitPatch,
+        ttlS,
+        ttlMs,
+        deadlineMs,
+      );
     }
     const replyRouteJson = options.replyRoute
       ? canonicalJson({
@@ -2139,6 +2151,7 @@ export class RuntimeInputStore {
           cancelSeq: asInt(srow.cancel_seq),
           isReclaimed: false,
           mergedUserText,
+          claimedInputs: [{ ref: v.ref, kind: v.kind, contentJson: v.content }],
           ...(isMm ? { mergedUserContent: body } : {}),
           absorbedParentMsgSeq: isParentAgentMessage(v.kind, v.ref.message_id) ? userSeq : null,
         };
@@ -2357,6 +2370,7 @@ export class RuntimeInputStore {
           cancelSeq: asInt(srow.cancel_seq),
           isReclaimed: false,
           mergedUserText,
+          claimedInputs: [{ ref: v.ref, kind: v.kind, contentJson: v.content }],
           ...(isMm ? { mergedUserContent: body } : {}),
           absorbedParentMsgSeq: isParentAgentMessage(v.kind, v.ref.message_id) ? userSeq : null,
         };
@@ -2452,15 +2466,19 @@ export class RuntimeInputStore {
       let absorbedParentMsgSeq: number | null = null;
       const ids: number[] = [];
       const inputRefs: InputRef[] = [];
+      const claimedInputs: { ref: InputRef; kind: string; contentJson: string }[] = [];
       for (const r of pending) {
         ids.push(asInt(r.id));
         drainedBytes += asInt(r.content_bytes);
         drainedWake += asInt(r.wake);
         const itemId = String(r.item_id);
-        if (isParentAgentMessage(String(r.kind), itemId)) {
+        const kind = String(r.kind);
+        if (isParentAgentMessage(kind, itemId)) {
           absorbedParentMsgSeq = userSeq;
         }
-        inputRefs.push(createInputRef(target.store_id, target.session_id, itemId));
+        const ref = createInputRef(target.store_id, target.session_id, itemId);
+        inputRefs.push(ref);
+        claimedInputs.push({ ref, kind, contentJson: String(r.content_json ?? "") });
       }
 
       const newPendingCount = Math.max(0, asInt(srow.pending_count) - pending.length);
@@ -2532,6 +2550,7 @@ export class RuntimeInputStore {
         cancelSeq: asInt(srow.cancel_seq),
         isReclaimed: false,
         mergedUserText,
+        claimedInputs,
         ...(mergedUserContent ? { mergedUserContent } : {}),
         absorbedParentMsgSeq,
       };
@@ -2599,6 +2618,11 @@ export class RuntimeInputStore {
       const inputRefs = delivered.map((r) =>
         createInputRef(target.store_id, target.session_id, String(r.item_id)),
       );
+      const reclaimedClaimedInputs = delivered.map((r, idx) => ({
+        ref: inputRefs[idx]!,
+        kind: String(r.kind),
+        contentJson: String(r.content_json ?? ""),
+      }));
       const msgSeq = delivered[0] ? asInt(delivered[0].delivered_seq, 1) : Math.max(1, safeNextSeq - 1);
       let reclaimedAbsorbedParentSeq: number | null = null;
       for (const r of delivered) {
@@ -2632,6 +2656,7 @@ export class RuntimeInputStore {
         cancelSeq: asInt(srow.cancel_seq),
         isReclaimed: true,
         mergedUserText: reclaimedMerged.mergedUserText,
+        claimedInputs: reclaimedClaimedInputs,
         ...(reclaimedMerged.mergedUserContent
           ? { mergedUserContent: reclaimedMerged.mergedUserContent }
           : {}),
@@ -2880,6 +2905,12 @@ export class RuntimeInputStore {
       resultSeq?: number | null;
       nextSeq?: number | null;
       deliverToParent?: boolean;
+      /**
+       * Optional transient delivery InputRef (e.g. `workflow_resume` input ref).
+       * Used ONLY for parent delivery `resultMessageId` & `payload.input_ref`;
+       * NEVER written back to persisted `sessions.result_route_json.input_ref` (Design 299 R2-2).
+       */
+      deliverInputRef?: InputRef | null;
       turnPassed?: boolean;
       projection?: PendingProjection | null;
       rounds?: number;
@@ -2887,7 +2918,17 @@ export class RuntimeInputStore {
       thinkingBlocks?: Record<string, unknown>[] | null;
       reasoningModel?: string | null;
       /** Optional callback executed inside the owner_epoch-fenced final() transaction. */
-      preCommit?: (tx: Transaction) => Promise<void>;
+      preCommit?: (
+        tx: Transaction,
+        info: {
+          effectiveStatus: TerminalStatus;
+          effectiveCancelBy: string | null;
+          effectiveErrorDetail: string | null;
+          cancelledConcurrently: boolean;
+        },
+      ) => Promise<void>;
+      /** Run `preCommit` even when `cancelledConcurrently === true` (used by `workflow_driver` journal settlement). */
+      runPreCommitOnCancel?: boolean;
     } = {},
   ): Promise<FinalBatch> {
     const sid = batch.target.session_id;
@@ -3112,17 +3153,37 @@ export class RuntimeInputStore {
           ? String(srow.cancel_reason ?? "cancelled")
           : (options.errorDetail ?? null);
         const effFinalText = cancelledConcurrently ? "" : finalText;
+        const isDriver = String(srow.session_kind) === "workflow_driver";
+        let effStructuredOutput = options.structuredOutput;
+        if (
+          cancelledConcurrently &&
+          isDriver &&
+          effStructuredOutput &&
+          typeof effStructuredOutput === "object" &&
+          !Array.isArray(effStructuredOutput)
+        ) {
+          effStructuredOutput = {
+            ...(effStructuredOutput as Record<string, unknown>),
+            status: effStatus,
+            cancel_by: effCancelBy,
+          };
+        }
 
-        if (options.preCommit && !cancelledConcurrently) {
-          await options.preCommit(tx);
+        if (options.preCommit && (!cancelledConcurrently || options.runPreCommitOnCancel)) {
+          await options.preCommit(tx, {
+            effectiveStatus: effStatus,
+            effectiveCancelBy: effCancelBy,
+            effectiveErrorDetail: effErrorDetail,
+            cancelledConcurrently,
+          });
         }
 
         const route = parseOptionalJson<Record<string, unknown>>(srow.result_route_json);
         let routeTarget = route?.target as TargetRef | undefined;
         let routeResultKind = (route?.result_kind as ResultKind | undefined) ?? null;
         const routeInputRef = route?.input_ref as InputRef | undefined;
+        const effectiveDeliverInputRef = options.deliverInputRef ?? routeInputRef;
         const hasAsyncFlag = Boolean(route && (route.has_async_waits || route.has_child_workflow));
-        const isDriver = String(srow.session_kind) === "workflow_driver";
         const prelimNextState: ExecutionState = asInt(srow.wake_pending_count) > 0 ? "queued" : "idle";
 
         // Check child waiting_continuation suspension (mirrors Python runtime_store.py:3870-3925,
@@ -3362,7 +3423,12 @@ export class RuntimeInputStore {
         // Guard 2: Normal async children have route.sync_wait == null -> 0 extra SQL.
         let suppressParentDelivery = false;
         let preLockedParentRow: Row | null | undefined;
-        if (!awaitingContinuation && route !== null && Object.hasOwn(route, "sync_wait") && route.sync_wait != null) {
+        if (
+          !awaitingContinuation &&
+          route !== null &&
+          Object.hasOwn(route, "sync_wait") &&
+          route.sync_wait != null
+        ) {
           const sw = parseSyncWaitRoute(route.sync_wait);
           if (!sw) {
             delete route.sync_wait;
@@ -3382,7 +3448,7 @@ export class RuntimeInputStore {
               // This round settles sw.message_id -> always clear sync_wait.
               delete route.sync_wait;
               routeDirty = true;
-              if (deliverToParent && routeTarget && routeResultKind && routeInputRef) {
+              if (deliverToParent && routeTarget && routeResultKind && effectiveDeliverInputRef) {
                 // Deep-first lock order: child row is already locked; lock parent row second.
                 preLockedParentRow = await lockSessionRow(tx, this.s, routeTarget.session_id);
                 const dbNowRow = await tx.fetchone(`SELECT ${now} AS db_now`);
@@ -3422,9 +3488,14 @@ export class RuntimeInputStore {
           deliverToParent &&
           routeTarget &&
           routeResultKind &&
-          routeInputRef
+          effectiveDeliverInputRef
         ) {
-          const resItemId = resultMessageId(batch.target, routeInputRef, batch.sendIndex, routeResultKind);
+          const resItemId = resultMessageId(
+            batch.target,
+            effectiveDeliverInputRef,
+            batch.sendIndex,
+            routeResultKind,
+          );
           const parentRow =
             preLockedParentRow !== undefined
               ? preLockedParentRow
@@ -3447,12 +3518,12 @@ export class RuntimeInputStore {
               const wakeInt = isSubtreeCancel || isWorkflowNodeResult || parentLc !== "open" ? 0 : 1;
               const payload: Record<string, unknown> = {
                 child_target: batch.target,
-                input_ref: routeInputRef,
+                input_ref: effectiveDeliverInputRef,
                 status: effStatus,
                 send_index: batch.sendIndex,
                 result_seq: assistantSeq,
                 final_text: effFinalText,
-                structured_output: options.structuredOutput ?? null,
+                structured_output: effStructuredOutput ?? null,
                 usage: options.usage ?? {},
                 error: effErrorDetail,
                 error_code: effErrorCode,
@@ -3538,8 +3609,8 @@ export class RuntimeInputStore {
           )
         ) {
           const resultJsonStr =
-            options.structuredOutput !== undefined && options.structuredOutput !== null
-              ? canonicalJson(stripNulDeep(options.structuredOutput))
+            effStructuredOutput !== undefined && effStructuredOutput !== null
+              ? canonicalJson(stripNulDeep(effStructuredOutput))
               : null;
           await tx.execute(
             `UPDATE ${this.q} SET status='delivered',terminal_status=?,cancel_by=?,result_seq=?,result_send_index=?,` +
@@ -3882,422 +3953,475 @@ export class RuntimeInputStore {
     for (let attempt = 0; attempt < 6; attempt++) {
       try {
         return await this.db.transaction(async (tx) => {
-      const rootRow = await this.store.getSession(target.session_id, tx);
-      if (!rootRow) throw new RuntimeRequestError("not_found");
-      await this.authorizeRow(tx, rootRow, options.actor);
+          const rootRow = await this.store.getSession(target.session_id, tx);
+          if (!rootRow) throw new RuntimeRequestError("not_found");
+          await this.authorizeRow(tx, rootRow, options.actor);
 
-      // Single InputRef cancellation: target ONLY the specific item_id.
-      if (isInputRef) {
-        const srow = await lockSessionRow(tx, this.s, target.session_id);
-        if (!srow) throw new RuntimeRequestError("not_found");
-        const qrow = await tx.fetchone(
-          `SELECT id,status,terminal_status,wake,content_bytes,delivered_send_index ` +
-            `FROM ${this.q} WHERE session_id=? AND item_id=?`,
-          [target.session_id, ref.message_id],
-        );
-        if (!qrow) throw new RuntimeRequestError("not_found");
+          // Single InputRef cancellation: target ONLY the specific item_id.
+          if (isInputRef) {
+            const srow = await lockSessionRow(tx, this.s, target.session_id);
+            if (!srow) throw new RuntimeRequestError("not_found");
+            const qrow = await tx.fetchone(
+              `SELECT id,status,terminal_status,wake,content_bytes,delivered_send_index ` +
+                `FROM ${this.q} WHERE session_id=? AND item_id=?`,
+              [target.session_id, ref.message_id],
+            );
+            if (!qrow) throw new RuntimeRequestError("not_found");
 
-        let stateStr: string;
-        if (String(qrow.status) === "pending") {
-          await tx.execute(
-            `UPDATE ${this.q} SET status='void',terminal_status='cancelled',cancel_by=?,` +
-              `error_code='cancelled',error_detail=?,completed_at=${now} WHERE id=? AND status='pending'`,
-            [cancelBy, reason, asInt(qrow.id)],
-          );
-          const newPending = Math.max(0, asInt(srow.pending_count) - 1);
-          const newWake = Math.max(0, asInt(srow.wake_pending_count) - asInt(qrow.wake));
-          const newBytes = Math.max(0, asInt(srow.pending_bytes) - asInt(qrow.content_bytes));
-          const nextExec =
-            String(srow.execution_state) === "queued" && newWake === 0
-              ? "idle"
-              : String(srow.execution_state);
-          await tx.execute(
-            `UPDATE ${this.s} SET execution_state=?,pending_count=?,wake_pending_count=?,pending_bytes=?,` +
-              `updated_at=${now} WHERE session_id=?`,
-            [nextExec, newPending, newWake, newBytes, target.session_id],
-          );
-          stateStr = "cancelled";
-        } else if (
-          String(qrow.status) === "waiting_continuation" &&
-          qrow.terminal_status == null &&
-          String(srow.execution_state) !== "running"
-        ) {
-          await tx.execute(
-            `UPDATE ${this.q} SET status='delivered',terminal_status='cancelled',cancel_by=?,` +
-              `result_send_index=COALESCE(delivered_send_index, 1),` +
-              `error_code='cancelled',error_detail=?,completed_at=${now} ` +
-              "WHERE id=? AND status='waiting_continuation' AND terminal_status IS NULL",
-            [cancelBy, reason, asInt(qrow.id)],
-          );
-          stateStr = "cancelled";
-        } else if (
-          String(qrow.status) === "delivered" &&
-          qrow.terminal_status == null &&
-          String(srow.execution_state) === "running" &&
-          asNullableInt(qrow.delivered_send_index) === asInt(srow.send_index)
-        ) {
-          await tx.execute(
-            `UPDATE ${this.s} SET cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,updated_at=${now} ` +
-              "WHERE session_id=?",
-            [cancelBy, reason, target.session_id],
-          );
-          stateStr = "cancel_requested";
-        } else {
-          stateStr = qrow.terminal_status != null ? String(qrow.terminal_status) : String(qrow.status);
-        }
+            let stateStr: string;
+            if (String(qrow.status) === "pending") {
+              await tx.execute(
+                `UPDATE ${this.q} SET status='void',terminal_status='cancelled',cancel_by=?,` +
+                  `error_code='cancelled',error_detail=?,completed_at=${now} WHERE id=? AND status='pending'`,
+                [cancelBy, reason, asInt(qrow.id)],
+              );
+              const newPending = Math.max(0, asInt(srow.pending_count) - 1);
+              const newWake = Math.max(0, asInt(srow.wake_pending_count) - asInt(qrow.wake));
+              const newBytes = Math.max(0, asInt(srow.pending_bytes) - asInt(qrow.content_bytes));
+              const nextExec =
+                String(srow.execution_state) === "queued" && newWake === 0
+                  ? "idle"
+                  : String(srow.execution_state);
+              await tx.execute(
+                `UPDATE ${this.s} SET execution_state=?,pending_count=?,wake_pending_count=?,pending_bytes=?,` +
+                  `updated_at=${now} WHERE session_id=?`,
+                [nextExec, newPending, newWake, newBytes, target.session_id],
+              );
+              stateStr = "cancelled";
+            } else if (
+              String(qrow.status) === "waiting_continuation" &&
+              qrow.terminal_status == null &&
+              String(srow.execution_state) !== "running"
+            ) {
+              await tx.execute(
+                `UPDATE ${this.q} SET status='delivered',terminal_status='cancelled',cancel_by=?,` +
+                  `result_send_index=COALESCE(delivered_send_index, 1),` +
+                  `error_code='cancelled',error_detail=?,completed_at=${now} ` +
+                  "WHERE id=? AND status='waiting_continuation' AND terminal_status IS NULL",
+                [cancelBy, reason, asInt(qrow.id)],
+              );
+              stateStr = "cancelled";
+            } else if (
+              String(qrow.status) === "delivered" &&
+              qrow.terminal_status == null &&
+              String(srow.execution_state) === "running" &&
+              asNullableInt(qrow.delivered_send_index) === asInt(srow.send_index)
+            ) {
+              await tx.execute(
+                `UPDATE ${this.s} SET cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,updated_at=${now} ` +
+                  "WHERE session_id=?",
+                [cancelBy, reason, target.session_id],
+              );
+              stateStr = "cancel_requested";
+            } else {
+              stateStr = qrow.terminal_status != null ? String(qrow.terminal_status) : String(qrow.status);
+            }
 
-        return {
-          input_ref: ref,
-          target,
-          message_id: ref.message_id,
-          newly_accepted: false,
-          state: stateStr,
-          send_index: asNullableInt(qrow.delivered_send_index),
-          notification: "not_needed",
-          reason,
-        };
-      }
+            return {
+              input_ref: ref,
+              target,
+              message_id: ref.message_id,
+              newly_accepted: false,
+              state: stateStr,
+              send_index: asNullableInt(qrow.delivered_send_index),
+              notification: "not_needed",
+              reason,
+            };
+          }
 
-      // Collect ONLY true descendants of target.session_id (never sibling branches!)
-      // and respect cancel_propagation='independent' (except workflow_driver).
-      // Strict Design 217 deep-first lock order: include any intermediate route parents
-      // (depth > targetDepth) referenced by active descendants BEFORE locking target so
-      // parent notifications never invert lock order (D+2 -> D -> D+1).
-      const cancelOrder: string[] = [];
-      const lockCandidates: { sid: string; depth: number; cancel: boolean }[] = [];
-      if (scope === "subtree") {
-        const targetDepth = asInt(rootRow.depth);
-        const treeRows = await tx.fetchall(
-          `SELECT session_id,parent_session_id,depth,session_kind,cancel_propagation,execution_state,result_route_json ` +
-            `FROM ${this.s} WHERE root_session_id=? AND depth>? ORDER BY depth ASC, session_id ASC`,
-          [String(rootRow.root_session_id), targetDepth],
-        );
-        const byParent = new Map<string, Row[]>();
-        const depthBySid = new Map<string, number>();
-        for (const r of treeRows) {
-          const rSid = String(r.session_id);
-          depthBySid.set(rSid, asInt(r.depth));
-          const pid = r.parent_session_id == null ? "" : String(r.parent_session_id);
-          const list = byParent.get(pid) ?? [];
-          list.push(r);
-          byParent.set(pid, list);
-        }
-        const queue: string[] = [target.session_id];
-        const allReachable: {
-          sid: string;
-          depth: number;
-          execState: string;
-          hasRewakeKeys: boolean;
-          routeTargetSid: string | null;
-        }[] = [];
-        while (queue.length > 0) {
-          const parentSid = queue.shift()!;
-          for (const child of byParent.get(parentSid) ?? []) {
-            const cSid = String(child.session_id);
-            const prop = String(child.cancel_propagation);
-            const isWfDriver = String(child.session_kind) === "workflow_driver";
-            if (onlyLinked && prop === "independent" && !isWfDriver) {
+          // Collect ONLY true descendants of target.session_id (never sibling branches!)
+          // and respect cancel_propagation='independent' (except workflow_driver).
+          // Strict Design 217 deep-first lock order: include any intermediate route parents
+          // (depth > targetDepth) referenced by active descendants BEFORE locking target so
+          // parent notifications never invert lock order (D+2 -> D -> D+1).
+          const cancelOrder: string[] = [];
+          const lockCandidates: { sid: string; depth: number; cancel: boolean }[] = [];
+          if (scope === "subtree") {
+            const targetDepth = asInt(rootRow.depth);
+            const treeRows = await tx.fetchall(
+              `SELECT session_id,parent_session_id,depth,session_kind,cancel_propagation,execution_state,result_route_json ` +
+                `FROM ${this.s} WHERE root_session_id=? AND depth>? ORDER BY depth ASC, session_id ASC`,
+              [String(rootRow.root_session_id), targetDepth],
+            );
+            const byParent = new Map<string, Row[]>();
+            const depthBySid = new Map<string, number>();
+            for (const r of treeRows) {
+              const rSid = String(r.session_id);
+              depthBySid.set(rSid, asInt(r.depth));
+              const pid = r.parent_session_id == null ? "" : String(r.parent_session_id);
+              const list = byParent.get(pid) ?? [];
+              list.push(r);
+              byParent.set(pid, list);
+            }
+            const queue: string[] = [target.session_id];
+            const allReachable: {
+              sid: string;
+              depth: number;
+              execState: string;
+              hasRewakeKeys: boolean;
+              routeTargetSid: string | null;
+            }[] = [];
+            while (queue.length > 0) {
+              const parentSid = queue.shift()!;
+              for (const child of byParent.get(parentSid) ?? []) {
+                const cSid = String(child.session_id);
+                const prop = String(child.cancel_propagation);
+                const isWfDriver = String(child.session_kind) === "workflow_driver";
+                if (onlyLinked && prop === "independent" && !isWfDriver) {
+                  continue;
+                }
+                queue.push(cSid);
+                const cRoute = tryParseOptionalJson<Record<string, unknown>>(child.result_route_json);
+                const rt = cRoute?.target as Record<string, unknown> | undefined;
+                const rtSid = typeof rt?.session_id === "string" ? rt.session_id : null;
+                allReachable.push({
+                  sid: cSid,
+                  depth: asInt(child.depth),
+                  execState: String(child.execution_state),
+                  hasRewakeKeys: hasRewakeOrTrackingKeys(cRoute),
+                  routeTargetSid: rtSid,
+                });
+              }
+            }
+            // Include queued/running descendants, closed/idle descendants holding revivable rewake keys,
+            // and idle descendants holding waiting_continuation rows or armed/firing timers.
+            const idleSids = allReachable
+              .filter((d) => d.execState !== "queued" && d.execState !== "running" && !d.hasRewakeKeys)
+              .map((d) => d.sid);
+            const suspendedWithWaits = new Set<string>();
+            if (idleSids.length > 0) {
+              const ph = idleSids.map(() => "?").join(",");
+              const wRows = await tx.fetchall(
+                `SELECT DISTINCT session_id FROM ${this.q} ` +
+                  `WHERE session_id IN (${ph}) AND status='waiting_continuation' AND terminal_status IS NULL`,
+                idleSids,
+              );
+              for (const wr of wRows) suspendedWithWaits.add(String(wr.session_id));
+
+              const timerPrefix =
+                tx.dialect === "postgres"
+                  ? "state_key LIKE 'timer:%'"
+                  : "state_key >= 'timer:' AND state_key < 'timer;'";
+              const statusExpr =
+                tx.dialect === "postgres"
+                  ? `(CASE WHEN ${timerPrefix} THEN (value_json::jsonb)->>'status' END)`
+                  : tx.dialect === "mysql"
+                    ? `(CASE WHEN ${timerPrefix} THEN JSON_UNQUOTE(JSON_EXTRACT(value_json, '$.status')) END)`
+                    : `(CASE WHEN ${timerPrefix} THEN json_extract(value_json, '$.status') END)`;
+              const tRows = await tx.fetchall(
+                `SELECT DISTINCT session_id FROM ${this.store.t.session_runtime_state} ` +
+                  `WHERE session_id IN (${ph}) AND ${timerPrefix} AND ${statusExpr} IN ('armed','firing')`,
+                idleSids,
+              );
+              for (const tr of tRows) suspendedWithWaits.add(String(tr.session_id));
+            }
+            const activeDescendants = allReachable.filter(
+              (d) =>
+                d.execState === "queued" ||
+                d.execState === "running" ||
+                d.hasRewakeKeys ||
+                suspendedWithWaits.has(d.sid),
+            );
+            const activeSidSet = new Set(activeDescendants.map((d) => d.sid));
+            const extraParents = new Map<string, number>();
+            for (const d of activeDescendants) {
+              const rtSid = d.routeTargetSid;
+              if (rtSid && rtSid !== target.session_id && !activeSidSet.has(rtSid)) {
+                const rtDepth = depthBySid.get(rtSid);
+                if (rtDepth !== undefined && rtDepth > targetDepth) {
+                  extraParents.set(rtSid, rtDepth);
+                }
+              }
+              lockCandidates.push({ sid: d.sid, depth: d.depth, cancel: true });
+            }
+            for (const [pSid, pDepth] of extraParents.entries()) {
+              lockCandidates.push({ sid: pSid, depth: pDepth, cancel: false });
+            }
+            lockCandidates.sort((a, b) =>
+              b.depth !== a.depth ? b.depth - a.depth : a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0,
+            );
+          }
+          lockCandidates.push({ sid: target.session_id, depth: asInt(rootRow.depth), cancel: true });
+
+          const lockedRows = new Map<string, Row>();
+          for (const item of lockCandidates) {
+            const srow = await lockSessionRow(tx, this.s, item.sid);
+            if (srow) {
+              lockedRows.set(item.sid, srow);
+            }
+            if (item.cancel) {
+              cancelOrder.push(item.sid);
+            }
+          }
+
+          let targetState = "cancelled";
+          const cancelledRunningSessionIds: string[] = [];
+          const voidedWorkflowDriverIds: string[] = [];
+          const cancelOrderSet = new Set(cancelOrder);
+          const pendingParentNotifications: {
+            childSid: string;
+            childTarget: TargetRef;
+            tenantId: string;
+            sendIndex: number;
+            routeTarget: TargetRef;
+            routeResultKind: ResultKind;
+            routeInputRef: InputRef;
+            effCancelBy: string;
+          }[] = [];
+
+          for (const sid of cancelOrder) {
+            const srow = lockedRows.get(sid);
+            if (!srow) continue;
+            const effCancelBy = sid === target.session_id ? cancelBy : "subtree";
+            const voided = await tx.execute(
+              `UPDATE ${this.q} SET status='void',terminal_status='cancelled',cancel_by=?,` +
+                `error_code='cancelled',error_detail=?,completed_at=${now} ` +
+                "WHERE session_id=? AND status='pending'",
+              [effCancelBy, reason, sid],
+            );
+            const execState = String(srow.execution_state);
+            const strippedRoute = stripRewakeRouteJson(srow.result_route_json, true);
+            if (execState === "running") {
+              if (strippedRoute.changed) {
+                await tx.execute(
+                  `UPDATE ${this.s} SET cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,` +
+                    `pending_count=0,wake_pending_count=0,pending_bytes=0,result_route_json=?,updated_at=${now} WHERE session_id=?`,
+                  [effCancelBy, reason, strippedRoute.nextJson, sid],
+                );
+              } else {
+                await tx.execute(
+                  `UPDATE ${this.s} SET cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,` +
+                    `pending_count=0,wake_pending_count=0,pending_bytes=0,updated_at=${now} WHERE session_id=?`,
+                  [effCancelBy, reason, sid],
+                );
+              }
+              cancelledRunningSessionIds.push(sid);
+              if (sid === target.session_id) targetState = "cancel_requested";
+            } else {
+              const settledWaiting = await tx.execute(
+                `UPDATE ${this.q} SET status='delivered',terminal_status='cancelled',cancel_by=?,` +
+                  `result_send_index=COALESCE(delivered_send_index, 1),` +
+                  `error_code='cancelled',error_detail=?,completed_at=${now} ` +
+                  "WHERE session_id=? AND status='waiting_continuation' AND terminal_status IS NULL",
+                [effCancelBy, reason, sid],
+              );
+              let nextRouteJson = strippedRoute.changed ? strippedRoute.nextJson : null;
+              let routeChanged = strippedRoute.changed;
+              if (voided > 0 || settledWaiting > 0) {
+                const parsedRouteForSw = tryParseOptionalJson<Record<string, unknown>>(
+                  routeChanged ? nextRouteJson : srow.result_route_json,
+                );
+                if (parsedRouteForSw && Object.hasOwn(parsedRouteForSw, "sync_wait")) {
+                  delete parsedRouteForSw.sync_wait;
+                  nextRouteJson = canonicalJson(parsedRouteForSw);
+                  routeChanged = true;
+                }
+              }
+              if (routeChanged) {
+                await tx.execute(
+                  `UPDATE ${this.s} SET execution_state='idle',cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,` +
+                    `pending_count=0,wake_pending_count=0,pending_bytes=0,result_route_json=?,updated_at=${now} WHERE session_id=?`,
+                  [effCancelBy, reason, nextRouteJson, sid],
+                );
+              } else {
+                await tx.execute(
+                  `UPDATE ${this.s} SET execution_state='idle',cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,` +
+                    `pending_count=0,wake_pending_count=0,pending_bytes=0,updated_at=${now} WHERE session_id=?`,
+                  [effCancelBy, reason, sid],
+                );
+              }
+              if (String(srow.session_kind) === "workflow_driver" && (voided > 0 || settledWaiting > 0)) {
+                const wfRunId =
+                  srow.start_input_message_id == null ? sid : String(srow.start_input_message_id);
+                const runKey = `workflow:run:${wfRunId}`;
+                const existingDoc = await this.store.getRuntimeState<Record<string, unknown>>(
+                  sid,
+                  runKey,
+                  tx,
+                );
+                if (existingDoc && existingDoc.aggregate_delivered !== true) {
+                  await this.store.putRuntimeState(
+                    sid,
+                    runKey,
+                    {
+                      ...existingDoc,
+                      status: "cancelled",
+                      cancel_by: effCancelBy,
+                      result: {
+                        run_id: wfRunId,
+                        status: "cancelled",
+                        results: {},
+                        final: null,
+                        errors: [reason],
+                        cancel_by: effCancelBy,
+                      },
+                      aggregate_delivered: true,
+                    },
+                    tx,
+                  );
+                  voidedWorkflowDriverIds.push(sid);
+                }
+              }
+              if (sid === target.session_id) {
+                targetState = voided > 0 || settledWaiting > 0 ? "cancelled" : "idle";
+              }
+              if (settledWaiting > 0 && srow.result_route_json != null) {
+                const route = tryParseOptionalJson<Record<string, unknown>>(srow.result_route_json);
+                const routeTarget = route?.target as TargetRef | undefined;
+                const routeResultKind = route?.result_kind as ResultKind | undefined;
+                const routeInputRef = route?.input_ref as InputRef | undefined;
+                if (
+                  routeTarget &&
+                  routeResultKind &&
+                  routeInputRef &&
+                  !cancelOrderSet.has(routeTarget.session_id)
+                ) {
+                  pendingParentNotifications.push({
+                    childSid: sid,
+                    childTarget: createTargetRef(this.store.storeId, sid),
+                    tenantId: String(srow.tenant_id),
+                    sendIndex: Math.max(1, asInt(srow.send_index, 1)),
+                    routeTarget,
+                    routeResultKind,
+                    routeInputRef,
+                    effCancelBy,
+                  });
+                }
+              }
+            }
+          }
+
+          // Deliver cancelled result to parents outside the cancelled set so parents never hang waiting.
+          // Any intermediate parent deeper than target was already locked deep-first in lockedRows.
+          // Pre-lock any outer parents in deterministic session_id order and keep lockedRows updated
+          // after each delivery so multiple notifications to the same parent preserve monotonic inbox_version
+          // and accurate pending_count / pending_bytes enforcement.
+          const outerParentSids = [
+            ...new Set(
+              pendingParentNotifications
+                .map((n) => n.routeTarget.session_id)
+                .filter((sid) => !lockedRows.has(sid)),
+            ),
+          ].sort();
+          for (const outerSid of outerParentSids) {
+            const fetched = await lockSessionRow(tx, this.s, outerSid);
+            if (fetched) {
+              lockedRows.set(outerSid, fetched);
+            }
+          }
+          for (const notif of pendingParentNotifications) {
+            const parentRow = lockedRows.get(notif.routeTarget.session_id);
+            const parentLc = parentRow ? String(parentRow.lifecycle) : "";
+            if (
+              !parentRow ||
+              (parentLc !== "open" && parentLc !== "suspended") ||
+              String(parentRow.tenant_id) !== notif.tenantId
+            ) {
               continue;
             }
-            queue.push(cSid);
-            const cRoute = tryParseOptionalJson<Record<string, unknown>>(child.result_route_json);
-            const rt = cRoute?.target as Record<string, unknown> | undefined;
-            const rtSid = typeof rt?.session_id === "string" ? rt.session_id : null;
-            allReachable.push({
-              sid: cSid,
-              depth: asInt(child.depth),
-              execState: String(child.execution_state),
-              hasRewakeKeys: hasRewakeOrTrackingKeys(cRoute),
-              routeTargetSid: rtSid,
+            const resItemId = resultMessageId(
+              notif.childTarget,
+              notif.routeInputRef,
+              notif.sendIndex,
+              notif.routeResultKind,
+            );
+            const exists = await tx.fetchone(`SELECT id FROM ${this.q} WHERE session_id=? AND item_id=?`, [
+              notif.routeTarget.session_id,
+              resItemId,
+            ]);
+            if (exists) continue;
+            const wakeInt =
+              notif.effCancelBy === "subtree" ||
+              notif.routeResultKind === "workflow_node_result" ||
+              parentLc !== "open"
+                ? 0
+                : 1;
+            const payload = {
+              child_target: notif.childTarget,
+              input_ref: notif.routeInputRef,
+              status: "cancelled",
+              send_index: notif.sendIndex,
+              result_seq: null,
+              final_text: "",
+              structured_output: null,
+              usage: {},
+              error: reason,
+              error_code: "cancelled",
+              cancel_by: notif.effCancelBy,
+              auto_closed: false,
+            };
+            const cleanCancelPayload = stripNulDeep(payload);
+            const content = canonicalJson(cleanCancelPayload);
+            const meta = canonicalJson({ accepted_protocol: PROTOCOL_VERSION });
+            const contentBytes = Buffer.byteLength(content, "utf8") + Buffer.byteLength(meta, "utf8");
+            if (
+              asInt(parentRow.pending_count) + 1 > this.hardPendingLimit ||
+              asInt(parentRow.pending_bytes) + contentBytes > this.inboxByteLimit
+            ) {
+              continue;
+            }
+            const reqHash = requestHash(notif.routeTarget, cleanCancelPayload, "normal");
+            const newParentVer = asInt(parentRow.inbox_version) + 1;
+            const flipQueued =
+              parentLc === "open" && String(parentRow.execution_state) === "idle" && wakeInt === 1;
+            await tx.execute(
+              `UPDATE ${this.s} SET inbox_version=?,wake_inbox_seq=wake_inbox_seq+?,` +
+                "wake_pending_count=wake_pending_count+?,pending_count=pending_count+1," +
+                "pending_bytes=pending_bytes+?," +
+                `execution_state=CASE WHEN ?=1 THEN 'queued' ELSE execution_state END,updated_at=${now} ` +
+                "WHERE session_id=?",
+              [
+                newParentVer,
+                wakeInt,
+                wakeInt,
+                contentBytes,
+                flipQueued ? 1 : 0,
+                notif.routeTarget.session_id,
+              ],
+            );
+            await tx.execute(
+              `INSERT INTO ${this.q} (` +
+                "session_id,item_id,inbox_version,kind,priority,wake,status," +
+                "content_json,content_bytes,meta_json,request_hash,result_kind,created_at" +
+                `) VALUES (?,?,?,?,'normal',?,'pending',?,?,?,?,?,${now})`,
+              [
+                notif.routeTarget.session_id,
+                resItemId,
+                newParentVer,
+                notif.routeResultKind,
+                wakeInt,
+                content,
+                contentBytes,
+                meta,
+                reqHash,
+                notif.routeResultKind,
+              ],
+            );
+            lockedRows.set(notif.routeTarget.session_id, {
+              ...parentRow,
+              inbox_version: newParentVer,
+              pending_count: asInt(parentRow.pending_count) + 1,
+              pending_bytes: asInt(parentRow.pending_bytes) + contentBytes,
+              wake_pending_count: asInt(parentRow.wake_pending_count) + wakeInt,
+              execution_state: flipQueued ? "queued" : String(parentRow.execution_state),
             });
           }
-        }
-        // Include queued/running descendants, closed/idle descendants holding revivable rewake keys,
-        // and idle descendants holding waiting_continuation rows or armed/firing timers.
-        const idleSids = allReachable
-          .filter((d) => d.execState !== "queued" && d.execState !== "running" && !d.hasRewakeKeys)
-          .map((d) => d.sid);
-        const suspendedWithWaits = new Set<string>();
-        if (idleSids.length > 0) {
-          const ph = idleSids.map(() => "?").join(",");
-          const wRows = await tx.fetchall(
-            `SELECT DISTINCT session_id FROM ${this.q} ` +
-              `WHERE session_id IN (${ph}) AND status='waiting_continuation' AND terminal_status IS NULL`,
-            idleSids,
-          );
-          for (const wr of wRows) suspendedWithWaits.add(String(wr.session_id));
 
-          const timerPrefix =
-            tx.dialect === "postgres"
-              ? "state_key LIKE 'timer:%'"
-              : "state_key >= 'timer:' AND state_key < 'timer;'";
-          const statusExpr =
-            tx.dialect === "postgres"
-              ? `(CASE WHEN ${timerPrefix} THEN (value_json::jsonb)->>'status' END)`
-              : tx.dialect === "mysql"
-                ? `(CASE WHEN ${timerPrefix} THEN JSON_UNQUOTE(JSON_EXTRACT(value_json, '$.status')) END)`
-                : `(CASE WHEN ${timerPrefix} THEN json_extract(value_json, '$.status') END)`;
-          const tRows = await tx.fetchall(
-            `SELECT DISTINCT session_id FROM ${this.store.t.session_runtime_state} ` +
-              `WHERE session_id IN (${ph}) AND ${timerPrefix} AND ${statusExpr} IN ('armed','firing')`,
-            idleSids,
-          );
-          for (const tr of tRows) suspendedWithWaits.add(String(tr.session_id));
-        }
-        const activeDescendants = allReachable.filter(
-          (d) =>
-            d.execState === "queued" ||
-            d.execState === "running" ||
-            d.hasRewakeKeys ||
-            suspendedWithWaits.has(d.sid),
-        );
-        const activeSidSet = new Set(activeDescendants.map((d) => d.sid));
-        const extraParents = new Map<string, number>();
-        for (const d of activeDescendants) {
-          const rtSid = d.routeTargetSid;
-          if (rtSid && rtSid !== target.session_id && !activeSidSet.has(rtSid)) {
-            const rtDepth = depthBySid.get(rtSid);
-            if (rtDepth !== undefined && rtDepth > targetDepth) {
-              extraParents.set(rtSid, rtDepth);
-            }
-          }
-          lockCandidates.push({ sid: d.sid, depth: d.depth, cancel: true });
-        }
-        for (const [pSid, pDepth] of extraParents.entries()) {
-          lockCandidates.push({ sid: pSid, depth: pDepth, cancel: false });
-        }
-        lockCandidates.sort((a, b) =>
-          b.depth !== a.depth ? b.depth - a.depth : a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0,
-        );
-      }
-      lockCandidates.push({ sid: target.session_id, depth: asInt(rootRow.depth), cancel: true });
+          // Cancel armed/firing timers on all cancelled sessions (keep_after_delivery=false)
+          await this.store.cancelSessionTimersTx(tx, cancelOrder, { keepAfterDelivery: false });
 
-      const lockedRows = new Map<string, Row>();
-      for (const item of lockCandidates) {
-        const srow = await lockSessionRow(tx, this.s, item.sid);
-        if (srow) {
-          lockedRows.set(item.sid, srow);
-        }
-        if (item.cancel) {
-          cancelOrder.push(item.sid);
-        }
-      }
-
-      let targetState = "cancelled";
-      const cancelledRunningSessionIds: string[] = [];
-      const cancelOrderSet = new Set(cancelOrder);
-      const pendingParentNotifications: {
-        childSid: string;
-        childTarget: TargetRef;
-        tenantId: string;
-        sendIndex: number;
-        routeTarget: TargetRef;
-        routeResultKind: ResultKind;
-        routeInputRef: InputRef;
-        effCancelBy: string;
-      }[] = [];
-
-      for (const sid of cancelOrder) {
-        const srow = lockedRows.get(sid);
-        if (!srow) continue;
-        const effCancelBy = sid === target.session_id ? cancelBy : "subtree";
-        const voided = await tx.execute(
-          `UPDATE ${this.q} SET status='void',terminal_status='cancelled',cancel_by=?,` +
-            `error_code='cancelled',error_detail=?,completed_at=${now} ` +
-            "WHERE session_id=? AND status='pending'",
-          [effCancelBy, reason, sid],
-        );
-        const execState = String(srow.execution_state);
-        const strippedRoute = stripRewakeRouteJson(srow.result_route_json, true);
-        if (execState === "running") {
-          if (strippedRoute.changed) {
-            await tx.execute(
-              `UPDATE ${this.s} SET cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,` +
-                `pending_count=0,wake_pending_count=0,pending_bytes=0,result_route_json=?,updated_at=${now} WHERE session_id=?`,
-              [effCancelBy, reason, strippedRoute.nextJson, sid],
-            );
-          } else {
-            await tx.execute(
-              `UPDATE ${this.s} SET cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,` +
-                `pending_count=0,wake_pending_count=0,pending_bytes=0,updated_at=${now} WHERE session_id=?`,
-              [effCancelBy, reason, sid],
-            );
-          }
-          cancelledRunningSessionIds.push(sid);
-          if (sid === target.session_id) targetState = "cancel_requested";
-        } else {
-          const settledWaiting = await tx.execute(
-            `UPDATE ${this.q} SET status='delivered',terminal_status='cancelled',cancel_by=?,` +
-              `result_send_index=COALESCE(delivered_send_index, 1),` +
-              `error_code='cancelled',error_detail=?,completed_at=${now} ` +
-              "WHERE session_id=? AND status='waiting_continuation' AND terminal_status IS NULL",
-            [effCancelBy, reason, sid],
-          );
-          if (strippedRoute.changed) {
-            await tx.execute(
-              `UPDATE ${this.s} SET execution_state='idle',cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,` +
-                `pending_count=0,wake_pending_count=0,pending_bytes=0,result_route_json=?,updated_at=${now} WHERE session_id=?`,
-              [effCancelBy, reason, strippedRoute.nextJson, sid],
-            );
-          } else {
-            await tx.execute(
-              `UPDATE ${this.s} SET execution_state='idle',cancel_seq=cancel_seq+1,cancel_by=?,cancel_reason=?,` +
-                `pending_count=0,wake_pending_count=0,pending_bytes=0,updated_at=${now} WHERE session_id=?`,
-              [effCancelBy, reason, sid],
-            );
-          }
-          if (sid === target.session_id) {
-            targetState = voided > 0 || settledWaiting > 0 ? "cancelled" : "idle";
-          }
-          if (settledWaiting > 0 && srow.result_route_json != null) {
-            const route = tryParseOptionalJson<Record<string, unknown>>(srow.result_route_json);
-            const routeTarget = route?.target as TargetRef | undefined;
-            const routeResultKind = route?.result_kind as ResultKind | undefined;
-            const routeInputRef = route?.input_ref as InputRef | undefined;
-            if (
-              routeTarget &&
-              routeResultKind &&
-              routeInputRef &&
-              !cancelOrderSet.has(routeTarget.session_id)
-            ) {
-              pendingParentNotifications.push({
-                childSid: sid,
-                childTarget: createTargetRef(this.store.storeId, sid),
-                tenantId: String(srow.tenant_id),
-                sendIndex: Math.max(1, asInt(srow.send_index, 1)),
-                routeTarget,
-                routeResultKind,
-                routeInputRef,
-                effCancelBy,
-              });
-            }
-          }
-        }
-      }
-
-      // Deliver cancelled result to parents outside the cancelled set so parents never hang waiting.
-      // Any intermediate parent deeper than target was already locked deep-first in lockedRows.
-      // Pre-lock any outer parents in deterministic session_id order and keep lockedRows updated
-      // after each delivery so multiple notifications to the same parent preserve monotonic inbox_version
-      // and accurate pending_count / pending_bytes enforcement.
-      const outerParentSids = [
-        ...new Set(
-          pendingParentNotifications
-            .map((n) => n.routeTarget.session_id)
-            .filter((sid) => !lockedRows.has(sid)),
-        ),
-      ].sort();
-      for (const outerSid of outerParentSids) {
-        const fetched = await lockSessionRow(tx, this.s, outerSid);
-        if (fetched) {
-          lockedRows.set(outerSid, fetched);
-        }
-      }
-      for (const notif of pendingParentNotifications) {
-        const parentRow = lockedRows.get(notif.routeTarget.session_id);
-        const parentLc = parentRow ? String(parentRow.lifecycle) : "";
-        if (
-          !parentRow ||
-          (parentLc !== "open" && parentLc !== "suspended") ||
-          String(parentRow.tenant_id) !== notif.tenantId
-        ) {
-          continue;
-        }
-        const resItemId = resultMessageId(
-          notif.childTarget,
-          notif.routeInputRef,
-          notif.sendIndex,
-          notif.routeResultKind,
-        );
-        const exists = await tx.fetchone(`SELECT id FROM ${this.q} WHERE session_id=? AND item_id=?`, [
-          notif.routeTarget.session_id,
-          resItemId,
-        ]);
-        if (exists) continue;
-        const wakeInt =
-          notif.effCancelBy === "subtree" ||
-          notif.routeResultKind === "workflow_node_result" ||
-          parentLc !== "open"
-            ? 0
-            : 1;
-        const payload = {
-          child_target: notif.childTarget,
-          input_ref: notif.routeInputRef,
-          status: "cancelled",
-          send_index: notif.sendIndex,
-          result_seq: null,
-          final_text: "",
-          structured_output: null,
-          usage: {},
-          error: reason,
-          error_code: "cancelled",
-          cancel_by: notif.effCancelBy,
-          auto_closed: false,
-        };
-        const cleanCancelPayload = stripNulDeep(payload);
-        const content = canonicalJson(cleanCancelPayload);
-        const meta = canonicalJson({ accepted_protocol: PROTOCOL_VERSION });
-        const contentBytes = Buffer.byteLength(content, "utf8") + Buffer.byteLength(meta, "utf8");
-        if (
-          asInt(parentRow.pending_count) + 1 > this.hardPendingLimit ||
-          asInt(parentRow.pending_bytes) + contentBytes > this.inboxByteLimit
-        ) {
-          continue;
-        }
-        const reqHash = requestHash(notif.routeTarget, cleanCancelPayload, "normal");
-        const newParentVer = asInt(parentRow.inbox_version) + 1;
-        const flipQueued =
-          parentLc === "open" && String(parentRow.execution_state) === "idle" && wakeInt === 1;
-        await tx.execute(
-          `UPDATE ${this.s} SET inbox_version=?,wake_inbox_seq=wake_inbox_seq+?,` +
-            "wake_pending_count=wake_pending_count+?,pending_count=pending_count+1," +
-            "pending_bytes=pending_bytes+?," +
-            `execution_state=CASE WHEN ?=1 THEN 'queued' ELSE execution_state END,updated_at=${now} ` +
-            "WHERE session_id=?",
-          [newParentVer, wakeInt, wakeInt, contentBytes, flipQueued ? 1 : 0, notif.routeTarget.session_id],
-        );
-        await tx.execute(
-          `INSERT INTO ${this.q} (` +
-            "session_id,item_id,inbox_version,kind,priority,wake,status," +
-            "content_json,content_bytes,meta_json,request_hash,result_kind,created_at" +
-            `) VALUES (?,?,?,?,'normal',?,'pending',?,?,?,?,?,${now})`,
-          [
-            notif.routeTarget.session_id,
-            resItemId,
-            newParentVer,
-            notif.routeResultKind,
-            wakeInt,
-            content,
-            contentBytes,
-            meta,
-            reqHash,
-            notif.routeResultKind,
-          ],
-        );
-        lockedRows.set(notif.routeTarget.session_id, {
-          ...parentRow,
-          inbox_version: newParentVer,
-          pending_count: asInt(parentRow.pending_count) + 1,
-          pending_bytes: asInt(parentRow.pending_bytes) + contentBytes,
-          wake_pending_count: asInt(parentRow.wake_pending_count) + wakeInt,
-          execution_state: flipQueued ? "queued" : String(parentRow.execution_state),
-        });
-      }
-
-      // Cancel armed/firing timers on all cancelled sessions (keep_after_delivery=false)
-      await this.store.cancelSessionTimersTx(tx, cancelOrder, { keepAfterDelivery: false });
-
-      return {
-        input_ref: null,
-        target,
-        message_id: null,
-        newly_accepted: false,
-        state: targetState,
-        send_index: null,
-        notification: "not_needed",
-        reason,
-        cancelled_running_session_ids: cancelledRunningSessionIds,
-      };
+          return {
+            input_ref: null,
+            target,
+            message_id: null,
+            newly_accepted: false,
+            state: targetState,
+            send_index: null,
+            notification: "not_needed",
+            reason,
+            cancelled_running_session_ids: cancelledRunningSessionIds,
+            voided_workflow_driver_ids: voidedWorkflowDriverIds,
+          };
         });
       } catch (err) {
         if (isDeadlockError(err) && attempt < 5) {
@@ -4730,12 +4854,17 @@ export class RuntimeInputStore {
 
           const execState = String(childRow.execution_state);
           const curSi = asInt(childRow.send_index);
+          const isDriver = String(childRow.session_kind) === "workflow_driver";
+          // Design 299 P0-2: workflow_driver inbox holds `workflow_node_result` rows marked completed
+          // with higher IDs than start_input_message_id; restrict to driver source inputs only.
+          const kindFilterSql = isDriver ? " AND kind IN ('user','workflow_continue')" : "";
+          const fallbackResultKind: ResultKind = isDriver ? "workflow_result" : "agent_result";
 
           // Only select actively waking / in-flight / waiting_continuation inputs; NEVER bind to
           // passive wake=0 sub_evt rows OR already-completed Schema 18 0-UPDATE delivered rows.
           const activeRow = await tx.fetchone(
             `SELECT item_id FROM ${this.q} ` +
-              "WHERE session_id=? AND terminal_status IS NULL AND (" +
+              `WHERE session_id=?${kindFilterSql} AND terminal_status IS NULL AND (` +
               "status='waiting_continuation' " +
               "OR (status='pending' AND wake=1) " +
               "OR (status='delivered' AND ?='running' AND delivered_send_index=?)" +
@@ -4755,7 +4884,7 @@ export class RuntimeInputStore {
                 parent_owner_epoch: Math.trunc(options.parentOwnerEpoch),
                 parent_cancel_seq: Math.trunc(options.parentCancelSeq),
               },
-              { target: options.parentTarget, result_kind: "agent_result" },
+              { target: options.parentTarget, result_kind: fallbackResultKind },
               inputRef,
               execState,
               curSi,
@@ -4776,14 +4905,22 @@ export class RuntimeInputStore {
           }
 
           // Child has no active non-terminal input: fetch latest delivered/settled round's result
-          // (excluding passive pending wake=0 rows and voided rows; including Schema 18 0-UPDATE completed delivered rows).
-          const lastRow = await tx.fetchone(
-            `SELECT item_id, result_send_index, delivered_send_index FROM ${this.q} ` +
-              "WHERE session_id=? AND status='delivered' AND (" +
+          // (excluding passive pending wake=0 rows; including Schema 18 0-UPDATE completed delivered rows,
+          // and voided-cancelled driver start rows when killed while queued).
+          const lastStatusPredicate = isDriver
+            ? "(status='delivered' AND (" +
               "terminal_status IS NOT NULL " +
               "OR (delivered_send_index IS NOT NULL AND delivered_send_index<=? " +
               "AND NOT (?='running' AND delivered_send_index=?))" +
-              ") ORDER BY id DESC LIMIT 1",
+              ") OR (status='void' AND terminal_status IS NOT NULL))"
+            : "status='delivered' AND (" +
+              "terminal_status IS NOT NULL " +
+              "OR (delivered_send_index IS NOT NULL AND delivered_send_index<=? " +
+              "AND NOT (?='running' AND delivered_send_index=?))" +
+              ")";
+          const lastRow = await tx.fetchone(
+            `SELECT item_id, result_send_index, delivered_send_index FROM ${this.q} ` +
+              `WHERE session_id=?${kindFilterSql} AND ${lastStatusPredicate} ORDER BY id DESC LIMIT 1`,
             [childTarget.session_id, curSi, execState, curSi],
           );
           let latestResult: Result | null = null;
@@ -4800,12 +4937,19 @@ export class RuntimeInputStore {
             }
             const route = tryParseOptionalJson<Record<string, unknown>>(childRow.result_route_json);
             const routeInputRef = route?.input_ref as InputRef | undefined;
+            const effectiveResultKind = (route?.result_kind as ResultKind | undefined) ?? fallbackResultKind;
+            const effectiveDeliverRef = isDriver ? lastRef : (routeInputRef ?? lastRef);
             const resSendIdx =
               latestResult?.send_index ??
               asNullableInt(lastRow.result_send_index) ??
               asNullableInt(lastRow.delivered_send_index);
-            if (routeInputRef && resSendIdx != null) {
-              const resItemId = resultMessageId(childTarget, routeInputRef, resSendIdx, "agent_result");
+            if (effectiveDeliverRef && resSendIdx != null) {
+              const resItemId = resultMessageId(
+                childTarget,
+                effectiveDeliverRef,
+                resSendIdx,
+                effectiveResultKind,
+              );
               const pRes = await tx.fetchone(
                 `SELECT 1 AS present FROM ${this.q} ` +
                   "WHERE session_id=? AND item_id=? AND status='pending' LIMIT 1",
@@ -4855,7 +4999,11 @@ export class RuntimeInputStore {
     this.checkStore(childTarget);
     if (options.parentTarget) this.checkStore(options.parentTarget);
     const now = nowSql(this.db.dialect);
-    const expectedRef = createInputRef(childTarget.store_id, childTarget.session_id, options.expectedMessageId);
+    const expectedRef = createInputRef(
+      childTarget.store_id,
+      childTarget.session_id,
+      options.expectedMessageId,
+    );
 
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
@@ -4867,7 +5015,9 @@ export class RuntimeInputStore {
 
           const joined = await this.fetchResultJoinedRow(tx, expectedRef);
           const settledResult =
-            joined && joined.input_item_id != null ? this.parseResultFromJoinedRow(expectedRef, joined) : null;
+            joined && joined.input_item_id != null
+              ? this.parseResultFromJoinedRow(expectedRef, joined)
+              : null;
 
           const route = tryParseOptionalJson<Record<string, unknown>>(childRow.result_route_json);
           const curSw = route ? parseSyncWaitRoute(route.sync_wait) : null;
@@ -4929,7 +5079,10 @@ export class RuntimeInputStore {
         throw err;
       }
     }
-    throw new RuntimeRequestError("store_commit_unknown", "promoteSyncWaitToAsync exhausted deadlock retries");
+    throw new RuntimeRequestError(
+      "store_commit_unknown",
+      "promoteSyncWaitToAsync exhausted deadlock retries",
+    );
   }
 
   /**

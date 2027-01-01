@@ -1,6 +1,11 @@
 import type { RuntimeDescriptor } from "../canonical/descriptors.js";
 import { CapacityError, RuntimeRequestError, SessionLeaseLost } from "../canonical/errors.js";
-import { createTargetRef, createTrustedActor } from "../canonical/identifiers.js";
+import {
+  createTargetRef,
+  createTrustedActor,
+  type InputRef,
+  type TerminalStatus,
+} from "../canonical/identifiers.js";
 import { AgentEventBus, AgentEventType } from "../core/events.js";
 import { type AgentLoopConfig, AgentPipeline } from "../core/pipeline.js";
 import type { ToolExecutionRole } from "../core/tools.js";
@@ -13,7 +18,7 @@ import {
   type WorkflowRunJournalRecord,
   workflowRunKey,
 } from "../workflow/journal.js";
-import { executeWorkflowDriverBatch } from "../workflow/runner.js";
+import { executeWorkflowDriverBatch, extractWorkflowResumeFromBatch } from "../workflow/runner.js";
 import { executeBackgroundSession } from "./background_execution.js";
 import {
   aggregateMatchingRules,
@@ -24,9 +29,9 @@ import {
   subtreeEventMessageId,
 } from "./event_subscriptions.js";
 import type { ExecutionEnvironment } from "./factory.js";
+import type { Runtime } from "./runtime.js";
 import { outputResponseFormat } from "./spec.js";
 import { LEAF_AGENT_CTL_DEFINITION, wrapLeafAgentCliHandler } from "./subagent_cli.js";
-import type { Runtime } from "./runtime.js";
 
 interface ActiveTurn {
   ownerEpoch: number;
@@ -43,6 +48,17 @@ export interface ShutdownResult {
   remainingTasks: number;
 }
 
+export interface WorkflowDriverSettledEvent {
+  readonly sessionId: string;
+  readonly parentSessionId: string | null;
+  readonly runId: string;
+  readonly name: string;
+  readonly status: TerminalStatus;
+  readonly errorDetail: string | null;
+  readonly descriptor: RuntimeDescriptor;
+  readonly isResume: boolean;
+}
+
 export class RuntimeWorker {
   readonly runtime: Runtime;
   readonly port: RuntimeInputStore;
@@ -57,6 +73,9 @@ export class RuntimeWorker {
   private capacitySaturated = false;
   private readonly coalesceTimers = new Map<string, { timer: NodeJS.Timeout; dueMs: number }>();
   private readonly settledListeners = new Set<(sessionId: string, sendIndex: number) => void>();
+  private readonly workflowDriverSettledListeners = new Set<
+    (event: WorkflowDriverSettledEvent) => void | Promise<void>
+  >();
   private unsubWake: (() => void) | null = null;
   private unsubCancel: (() => void) | null = null;
   private periodicTimer: NodeJS.Timeout | null = null;
@@ -179,6 +198,27 @@ export class RuntimeWorker {
     };
   }
 
+  onWorkflowDriverSettled(listener: (event: WorkflowDriverSettledEvent) => void | Promise<void>): () => void {
+    this.workflowDriverSettledListeners.add(listener);
+    return () => {
+      this.workflowDriverSettledListeners.delete(listener);
+    };
+  }
+
+  private async notifyWorkflowDriverSettled(event: WorkflowDriverSettledEvent): Promise<void> {
+    const listeners = [...this.workflowDriverSettledListeners];
+    if (this.runtime.onWorkflowDriverSettled) {
+      listeners.unshift(this.runtime.onWorkflowDriverSettled);
+    }
+    for (const fn of listeners) {
+      try {
+        await fn(event);
+      } catch {
+        // Never propagate host observer errors into worker finalization or next_queued wakeups.
+      }
+    }
+  }
+
   private notifySettled(sessionId: string, sendIndex: number): void {
     for (const fn of [...this.settledListeners]) {
       try {
@@ -208,7 +248,12 @@ export class RuntimeWorker {
 
   releaseFuseReservation(sessionId: string, dispatched: boolean): void {
     this.fusedReservations.delete(sessionId);
-    if (!dispatched && !this.active.has(sessionId) && this.pendingRewakes.delete(sessionId) && this.isStarted) {
+    if (
+      !dispatched &&
+      !this.active.has(sessionId) &&
+      this.pendingRewakes.delete(sessionId) &&
+      this.isStarted
+    ) {
       this.trackBgTask(this.tryClaimSession(sessionId).then(() => undefined));
     }
     if (!dispatched && this.isStarted && (this.suspendedSlotCounts.size > 0 || this.capacitySaturated)) {
@@ -504,7 +549,11 @@ export class RuntimeWorker {
       this.pendingClaims.delete(sessionId);
       if (reservedLlmSlot) {
         this.pendingLlmClaims.delete(sessionId);
-        if (!launchedNonDriver && this.isStarted && (this.suspendedSlotCounts.size > 0 || this.capacitySaturated)) {
+        if (
+          !launchedNonDriver &&
+          this.isStarted &&
+          (this.suspendedSlotCounts.size > 0 || this.capacitySaturated)
+        ) {
           this.capacitySaturated = false;
           this.trackBgTask(this.wakeQueuedSessions());
         }
@@ -559,6 +608,12 @@ export class RuntimeWorker {
   private async runWorkflowDriverBatch(batch: ClaimedBatch, controller: AbortController): Promise<void> {
     const sid = batch.target.session_id;
     const runId = batch.startInputMessageId ?? batch.inputRefs[0]?.message_id ?? `run_${batch.sendIndex}`;
+    const wfCfg = batch.descriptor.config?.workflow as Record<string, unknown> | undefined;
+    const wfSpec = wfCfg?.spec as Record<string, unknown> | undefined;
+    const wfName = typeof wfSpec?.name === "string" && wfSpec.name.trim() ? wfSpec.name.trim() : runId;
+    const extractedResume = extractWorkflowResumeFromBatch(batch);
+    const detectedResume = extractedResume !== null;
+    const resumeDeliverRef: InputRef | null = extractedResume ? extractedResume.inputRef : null;
     try {
       const wfOut = await executeWorkflowDriverBatch(this.runtime, batch, controller.signal);
       const finalBatch = await this.port.final(batch, {
@@ -568,11 +623,38 @@ export class RuntimeWorker {
         errorCode: wfOut.errorCode,
         errorDetail: wfOut.errorDetail,
         deliverToParent: true,
-        preCommit: async (tx) => {
-          await putJournalEntry(this.runtime.store, sid, workflowRunKey(wfOut.runId), wfOut.runJournal, tx);
+        deliverInputRef: wfOut.deliverInputRef,
+        runPreCommitOnCancel: true,
+        preCommit: async (tx, info) => {
+          const journalToSave: WorkflowRunJournalRecord =
+            info.effectiveStatus === "cancelled" && wfOut.runJournal.status !== "cancelled"
+              ? {
+                  ...wfOut.runJournal,
+                  status: "cancelled",
+                  cancel_by: info.effectiveCancelBy ?? "user",
+                  result: {
+                    ...(wfOut.structuredOutput as unknown as Record<string, unknown>),
+                    status: "cancelled",
+                    cancel_by: info.effectiveCancelBy ?? "user",
+                  },
+                  aggregate_delivered: true,
+                }
+              : wfOut.runJournal;
+          await putJournalEntry(this.runtime.store, sid, workflowRunKey(wfOut.runId), journalToSave, tx);
         },
       });
       this.notifySettled(sid, batch.sendIndex);
+      await this.notifyWorkflowDriverSettled({
+        sessionId: sid,
+        parentSessionId: batch.parentSessionId,
+        runId: wfOut.runId,
+        name: wfName,
+        status: finalBatch.effectiveStatus,
+        errorDetail:
+          finalBatch.effectiveStatus === "cancelled" ? (wfOut.errorDetail ?? "cancelled") : wfOut.errorDetail,
+        descriptor: batch.descriptor,
+        isResume: wfOut.isResume,
+      });
       if (finalBatch.resultRef) {
         await this.runtime.wakeTransport.publishWake(finalBatch.resultRef.session_id, {
           reason: "workflow_result",
@@ -605,7 +687,9 @@ export class RuntimeWorker {
           errorCode: "workflow_driver_error",
           errorDetail: errMsg,
           deliverToParent: true,
-          preCommit: async (tx) => {
+          deliverInputRef: resumeDeliverRef,
+          runPreCommitOnCancel: true,
+          preCommit: async (tx, info) => {
             const existing = await getJournalEntry<WorkflowRunJournalRecord>(
               this.runtime.store,
               sid,
@@ -613,14 +697,21 @@ export class RuntimeWorker {
               tx,
             );
             if (existing) {
+              const effStatus = info.effectiveStatus === "cancelled" ? "cancelled" : "failed";
+              const effCancelBy = effStatus === "cancelled" ? (info.effectiveCancelBy ?? "user") : null;
               await putJournalEntry(
                 this.runtime.store,
                 sid,
                 workflowRunKey(runId),
                 {
                   ...existing,
-                  status: "failed",
-                  result: failResult as unknown as Record<string, unknown>,
+                  status: effStatus,
+                  cancel_by: effCancelBy,
+                  result: {
+                    ...failResult,
+                    status: effStatus,
+                    cancel_by: effCancelBy,
+                  } as unknown as Record<string, unknown>,
                   aggregate_delivered: true,
                 },
                 tx,
@@ -629,6 +720,16 @@ export class RuntimeWorker {
           },
         });
         this.notifySettled(sid, batch.sendIndex);
+        await this.notifyWorkflowDriverSettled({
+          sessionId: sid,
+          parentSessionId: batch.parentSessionId,
+          runId,
+          name: wfName,
+          status: finalBatch.effectiveStatus,
+          errorDetail: errMsg,
+          descriptor: batch.descriptor,
+          isResume: detectedResume,
+        });
         if (finalBatch.resultRef) {
           await this.runtime.wakeTransport.publishWake(finalBatch.resultRef.session_id, {
             reason: "workflow_result",
@@ -934,7 +1035,9 @@ export class RuntimeWorker {
             ? ((dcfg.child_spec as Record<string, unknown>).output_schema as Record<string, unknown>)
             : null;
       const effectiveResponseFormat =
-        dcfg.response_format && typeof dcfg.response_format === "object" && !Array.isArray(dcfg.response_format)
+        dcfg.response_format &&
+        typeof dcfg.response_format === "object" &&
+        !Array.isArray(dcfg.response_format)
           ? (dcfg.response_format as Record<string, unknown>)
           : rawOutputSchema !== null
             ? outputResponseFormat(rawOutputSchema)
@@ -961,16 +1064,31 @@ export class RuntimeWorker {
         ...(effectiveResponseFormat !== undefined ? { responseFormat: effectiveResponseFormat } : {}),
       };
 
-      // Enforce execution-role allowedRoles, descriptor-level tool grant clamping, and immutable agent depth cap.
+      // Enforce execution-role allowedRoles, descriptor-level tool grant/exclude clamping, and immutable agent depth cap.
       const rawToolsGrant = dcfg.tools;
+      const rawExcludedTools = dcfg.excluded_tools;
       let effectiveRegistry = env.toolRegistry ? env.toolRegistry.filterByRole(execRole) : null;
       if (effectiveRegistry && Array.isArray(rawToolsGrant)) {
         effectiveRegistry = effectiveRegistry.subset(
           rawToolsGrant.filter((t): t is string => typeof t === "string"),
         );
       }
+      if (effectiveRegistry && Array.isArray(rawExcludedTools) && rawExcludedTools.length > 0) {
+        for (const rawEx of rawExcludedTools) {
+          if (typeof rawEx === "string" && rawEx.trim()) {
+            effectiveRegistry.unregister(rawEx.trim());
+          }
+        }
+      }
       const agentDepth = typeof dcfg.agent_depth === "number" ? dcfg.agent_depth : batch.depth;
       const maxAgentDepth = typeof dcfg.max_agent_depth === "number" ? dcfg.max_agent_depth : 1;
+      if (effectiveRegistry && (execRole === "workflow_node" || agentDepth >= maxAgentDepth)) {
+        for (const def of effectiveRegistry.definitions()) {
+          if (def.workflowCapability) {
+            effectiveRegistry.unregister(def.name);
+          }
+        }
+      }
       if (effectiveRegistry && agentDepth >= maxAgentDepth) {
         for (const def of effectiveRegistry.definitions()) {
           const cap = def.subagentCapability;

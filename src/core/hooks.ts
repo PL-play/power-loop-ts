@@ -32,6 +32,10 @@ export const HookPoint = {
   SUBAGENT_SPAWNED: "subagent.spawned",
   SUBAGENT_SETTLED: "subagent.settled",
   SUBAGENT_SIGNALED: "subagent.signaled",
+  WORKFLOW_BEFORE_RUN: "workflow.before_run",
+  WORKFLOW_STARTED: "workflow.started",
+  WORKFLOW_SETTLED: "workflow.settled",
+  WORKFLOW_SIGNALED: "workflow.signaled",
 } as const;
 
 export type HookPointName = (typeof HookPoint)[keyof typeof HookPoint] | (string & {});
@@ -205,6 +209,65 @@ export interface SubagentSignaledCtx extends BaseHookCtx {
   mode?: "sync" | "bg" | null;
 }
 
+export interface WorkflowGraphNodeSummary {
+  t: string;
+  id: string;
+  label: string;
+  children?: WorkflowGraphNodeSummary[];
+  probe?: string;
+  total?: number;
+  max?: number;
+}
+
+export interface WorkflowGraphSummary {
+  name: string;
+  root: WorkflowGraphNodeSummary;
+}
+
+export interface WorkflowBeforeRunCtx extends BaseHookCtx {
+  parentSessionId: string;
+  name: string;
+  source: "template" | "file" | "inline" | "resume";
+  isResume: boolean;
+  mode: "sync" | "bg";
+  spec: Record<string, unknown>;
+  resumeMeta?: Record<string, unknown> | null;
+  rejectReason?: string | null;
+}
+
+export interface WorkflowStartedCtx extends BaseHookCtx {
+  parentSessionId: string;
+  driverSessionId: string;
+  runId: string;
+  name: string;
+  mode: "sync" | "bg";
+  nodeCount: number;
+  graphSummary: WorkflowGraphSummary;
+  newlyCreated: boolean;
+}
+
+export interface WorkflowSettledCtx extends BaseHookCtx {
+  parentSessionId: string;
+  driverSessionId: string;
+  runId: string;
+  name: string;
+  status: string;
+  degradedToBg: boolean;
+  durationMs: number;
+  errorCount: number;
+}
+
+export interface WorkflowSignaledCtx extends BaseHookCtx {
+  action: "send" | "steer" | "resume" | "kill";
+  parentSessionId: string;
+  driverSessionId: string;
+  runId: string;
+  name?: string | null;
+  node?: string | null;
+  targetSessionId?: string | null;
+  driverVoided?: boolean;
+}
+
 export interface HookContextMap {
   [HookPoint.SESSION_START]: SessionStartCtx;
   [HookPoint.SESSION_END]: SessionEndCtx;
@@ -228,6 +291,10 @@ export interface HookContextMap {
   [HookPoint.SUBAGENT_SPAWNED]: SubagentSpawnedCtx;
   [HookPoint.SUBAGENT_SETTLED]: SubagentSettledCtx;
   [HookPoint.SUBAGENT_SIGNALED]: SubagentSignaledCtx;
+  [HookPoint.WORKFLOW_BEFORE_RUN]: WorkflowBeforeRunCtx;
+  [HookPoint.WORKFLOW_STARTED]: WorkflowStartedCtx;
+  [HookPoint.WORKFLOW_SETTLED]: WorkflowSettledCtx;
+  [HookPoint.WORKFLOW_SIGNALED]: WorkflowSignaledCtx;
 }
 
 export type HookContextFor<P extends HookPointName> = P extends keyof HookContextMap

@@ -70,6 +70,7 @@ export class WorkflowRunHandle {
   readonly target: TargetRef;
   readonly inputRef: InputRef;
   readonly runId: string;
+  readonly newlyCreated: boolean;
 
   constructor(
     client: RuntimeClient,
@@ -77,6 +78,7 @@ export class WorkflowRunHandle {
     target: TargetRef,
     inputRef: InputRef,
     runId?: string,
+    newlyCreated = true,
   ) {
     if (inputRef.store_id !== target.store_id || inputRef.session_id !== target.session_id) {
       throw new RuntimeRequestError("invalid_options", "workflow handle target/start mismatch");
@@ -86,6 +88,7 @@ export class WorkflowRunHandle {
     this.target = target;
     this.inputRef = inputRef;
     this.runId = runId ?? inputRef.message_id;
+    this.newlyCreated = newlyCreated;
   }
 
   async wait(options: { deadlineMs?: number; pollIntervalMs?: number } = {}): Promise<WorkflowResult> {
@@ -135,7 +138,11 @@ export async function submitWorkflow(
     descriptor?: RuntimeDescriptor | Record<string, unknown> | null;
     note?: string | null;
     allowedTools?: readonly string[] | null;
+    toolExclude?: readonly string[] | null;
+    allowedSkills?: readonly string[] | null;
     ownerEpoch?: number | null;
+    syncWait?: { message_id?: string; parent_owner_epoch: number; parent_cancel_seq: number } | null;
+    deferWake?: boolean;
   },
 ): Promise<WorkflowRunHandle> {
   const spec = WorkflowSpec.fromJson(rawSpec);
@@ -171,6 +178,12 @@ export async function submitWorkflow(
   if (options.note?.trim()) wfEntry.note = options.note.trim();
   if (options.allowedTools !== undefined && options.allowedTools !== null) {
     wfEntry.allowed_tools = [...new Set(options.allowedTools)].sort();
+  }
+  if (options.toolExclude !== undefined && options.toolExclude !== null && options.toolExclude.length > 0) {
+    wfEntry.tool_exclude = [...new Set(options.toolExclude.map((t) => t.trim()).filter(Boolean))].sort();
+  }
+  if (options.allowedSkills !== undefined && options.allowedSkills !== null) {
+    wfEntry.allowed_skills = [...new Set(options.allowedSkills)].sort();
   }
 
   const driverDesc = validateRuntimeDescriptor({
@@ -216,14 +229,22 @@ export async function submitWorkflow(
   const contentBytes = Buffer.byteLength(content, "utf8") + Buffer.byteLength(meta, "utf8");
   if (contentBytes > port.inboxByteLimit) throw new CapacityError();
   const reqHash = requestHash(driverTarget, spec.input, "normal");
-  const route = {
+  const route: Record<string, unknown> = {
     target: parentTarget,
     input_ref: startRef,
     result_kind: "workflow_result",
   };
+  if (options.syncWait) {
+    route.sync_wait = {
+      message_id: options.syncWait.message_id || startMid,
+      parent_owner_epoch: Math.trunc(options.syncWait.parent_owner_epoch),
+      parent_cancel_seq: Math.trunc(options.syncWait.parent_cancel_seq),
+    };
+  }
   const now = nowSql(store.db.dialect);
 
   let newlyCreated = false;
+  let existingQueued = false;
   try {
     newlyCreated = await store.db.transaction(async (tx) => {
       const existing = await lockSessionRow(tx, store.t.sessions, driverSid);
@@ -248,14 +269,21 @@ export async function submitWorkflow(
         if (String(existing.creation_identity_hash) !== identity) {
           throw new RuntimeRequestError("creation_conflict");
         }
+        existingQueued = String(existing.execution_state) === "queued";
         return false;
       }
 
+      // Design 299 P1-2: driver is at parent.depth + 1 and its leaves are at parent.depth + 2.
       const depth = asInt(parentRow.depth) + 1;
-      if (depth > store.maxSpawnDepth) {
-        throw new RuntimeRequestError("forbidden", "max spawn depth exceeded");
+      if (depth + 1 > store.maxSpawnDepth) {
+        throw new RuntimeRequestError(
+          "forbidden",
+          `max spawn depth exceeded (workflow leaves require parent.depth + 2 <= ${store.maxSpawnDepth})`,
+        );
       }
-      if (parentRow.result_route_json) {
+      // In sync mode, skip marking has_child_workflow on non-root parent (0 extra parent SQL;
+      // promoteSyncWaitToAsync sets has_async_waits atomically if sync wait times out to bg).
+      if (!options.syncWait && parentRow.result_route_json) {
         try {
           const pr = JSON.parse(String(parentRow.result_route_json)) as Record<string, unknown>;
           if (!pr.has_child_workflow) {
@@ -325,15 +353,16 @@ export async function submitWorkflow(
         throw new RuntimeRequestError("creation_conflict");
       }
       newlyCreated = false;
+      existingQueued = existing ? String(existing.execution_state) === "queued" : false;
     } else {
       throw err;
     }
   }
 
-  if (newlyCreated) {
+  if (!options.deferWake && (newlyCreated || existingQueued)) {
     await client.wakeTransport.publishWake(driverSid, { reason: "workflow_submit" });
   }
-  return new WorkflowRunHandle(client, options.actor, driverTarget, startRef, startMid);
+  return new WorkflowRunHandle(client, options.actor, driverTarget, startRef, startMid, newlyCreated);
 }
 
 function checkBudgetExhausted(
@@ -349,13 +378,12 @@ function checkBudgetExhausted(
     typeof obj[key] === "number" && Number.isFinite(obj[key] as number) ? (obj[key] as number) : null;
 
   const stopPctRaw = numField(budget, "stop_at_remaining_pct");
-  const stopFactor =
-    stopPctRaw !== null && stopPctRaw > 0 && stopPctRaw < 100 ? 1 - stopPctRaw / 100 : 1;
+  const stopFactor = stopPctRaw !== null && stopPctRaw > 0 && stopPctRaw <= 100 ? 1 - stopPctRaw / 100 : 1;
 
   const totalTokens =
     numField(rawTotals, "total_tokens") ??
-    ((numField(rawTotals, "prompt_tokens") ?? numField(rawTotals, "input_tokens") ?? 0) +
-      (numField(rawTotals, "completion_tokens") ?? numField(rawTotals, "output_tokens") ?? 0));
+    (numField(rawTotals, "prompt_tokens") ?? numField(rawTotals, "input_tokens") ?? 0) +
+      (numField(rawTotals, "completion_tokens") ?? numField(rawTotals, "output_tokens") ?? 0);
 
   const checks: [string, number][] = [
     ["max_tokens", totalTokens],
@@ -387,6 +415,9 @@ export async function resumeRun(
     message: string;
     messageId: string;
     actor: TrustedActor;
+    resumeMeta?: Record<string, unknown> | null;
+    syncWait?: { message_id?: string; parent_owner_epoch: number; parent_cancel_seq: number } | null;
+    deferWake?: boolean;
   },
 ): Promise<WorkflowRunHandle> {
   const store = client.store;
@@ -414,12 +445,16 @@ export async function resumeRun(
     throw new RuntimeRequestError("invalid_options", err instanceof Error ? err.message : String(err));
   }
 
-  // Canonical resume payload matching spec/06-workflow-yaml.md & Python runner.py
+  // Canonical resume payload matching spec/06-workflow-yaml.md & spec/09-workflow-manager.md
+  const resumeInner: Record<string, unknown> = {
+    node_id: options.nodeId,
+    message: options.message,
+  };
+  if (options.resumeMeta && Object.keys(options.resumeMeta).length > 0) {
+    resumeInner.resume_meta = options.resumeMeta;
+  }
   const resumePayload = {
-    workflow_resume: {
-      node_id: options.nodeId,
-      message: options.message,
-    },
+    workflow_resume: resumeInner,
   };
   const v = port.validateAcceptArgs(driverTarget, resumePayload, {
     messageId: options.messageId,
@@ -433,6 +468,7 @@ export async function resumeRun(
 
   // Atomic admission + enqueue inside ONE locked transaction (eliminates TOCTOU between check and accept).
   let newlyAccepted = false;
+  let existingQueued = false;
   try {
     newlyAccepted = await store.db.transaction(async (tx) => {
       const locked = await lockSessionRow(tx, store.t.sessions, driverTarget.session_id);
@@ -446,6 +482,7 @@ export async function resumeRun(
         if (String(existingItem.request_hash) !== v.digest) {
           throw new RuntimeRequestError("request_conflict");
         }
+        existingQueued = String(locked.execution_state) === "queued";
         return false;
       }
       if (String(locked.lifecycle) === "suspended") {
@@ -474,12 +511,65 @@ export async function resumeRun(
         throw new CapacityError();
       }
       const newVer = asInt(locked.inbox_version) + 1;
-      await tx.execute(
-        `UPDATE ${store.t.sessions} SET inbox_version=?,wake_inbox_seq=wake_inbox_seq+1,` +
-          "cancel_by=NULL,wake_pending_count=wake_pending_count+1,pending_count=pending_count+1," +
-          `pending_bytes=pending_bytes+?,execution_state='queued',updated_at=${now} WHERE session_id=?`,
-        [newVer, v.contentBytes, driverTarget.session_id],
-      );
+      const parentSid =
+        locked.parent_session_id == null ? options.actor.session_id : String(locked.parent_session_id);
+      if (options.syncWait) {
+        const fallbackParent = parentSid
+          ? createTargetRef(store.storeId, parentSid)
+          : createTargetRef(store.storeId, driverTarget.session_id);
+        const startFallbackRef = createInputRef(
+          store.storeId,
+          driverTarget.session_id,
+          runId || v.ref.message_id,
+        );
+        const { routeJson } = await port.mergeSyncWaitIntoRouteTx(
+          tx,
+          driverTarget.session_id,
+          locked.result_route_json,
+          {
+            message_id: options.syncWait.message_id || v.ref.message_id,
+            parent_owner_epoch: Math.trunc(options.syncWait.parent_owner_epoch),
+            parent_cancel_seq: Math.trunc(options.syncWait.parent_cancel_seq),
+          },
+          { target: fallbackParent, result_kind: "workflow_result" },
+          startFallbackRef,
+          String(locked.execution_state),
+          asInt(locked.send_index),
+        );
+        await tx.execute(
+          `UPDATE ${store.t.sessions} SET inbox_version=?,wake_inbox_seq=wake_inbox_seq+1,` +
+            "cancel_by=NULL,wake_pending_count=wake_pending_count+1,pending_count=pending_count+1," +
+            `pending_bytes=pending_bytes+?,execution_state='queued',result_route_json=?,updated_at=${now} WHERE session_id=?`,
+          [newVer, v.contentBytes, routeJson, driverTarget.session_id],
+        );
+      } else {
+        await tx.execute(
+          `UPDATE ${store.t.sessions} SET inbox_version=?,wake_inbox_seq=wake_inbox_seq+1,` +
+            "cancel_by=NULL,wake_pending_count=wake_pending_count+1,pending_count=pending_count+1," +
+            `pending_bytes=pending_bytes+?,execution_state='queued',updated_at=${now} WHERE session_id=?`,
+          [newVer, v.contentBytes, driverTarget.session_id],
+        );
+        // Spec 09 §2.1.3 #4: async resume_run after an earlier sync run must mark non-root parent async flags
+        // (deep-first lock order: driver row is already locked, parent row locked second).
+        if (parentSid) {
+          const parentRow = await lockSessionRow(tx, store.t.sessions, parentSid);
+          if (parentRow && parentRow.parent_session_id != null && parentRow.result_route_json != null) {
+            try {
+              const pr = JSON.parse(String(parentRow.result_route_json)) as Record<string, unknown>;
+              if (!pr.has_child_workflow || !pr.has_async_waits) {
+                pr.has_child_workflow = true;
+                pr.has_async_waits = true;
+                await tx.execute(
+                  `UPDATE ${store.t.sessions} SET result_route_json=?,updated_at=${now} WHERE session_id=?`,
+                  [canonicalJson(pr), parentSid],
+                );
+              }
+            } catch {
+              // ignore malformed route
+            }
+          }
+        }
+      }
       await tx.execute(
         `INSERT INTO ${store.t.follow_up_queue} (` +
           "session_id,item_id,inbox_version,kind,priority,wake,status," +
@@ -510,11 +600,11 @@ export async function resumeRun(
     }
   }
 
-  if (newlyAccepted) {
+  if (!options.deferWake && (newlyAccepted || existingQueued)) {
     await client.wakeTransport.publishWake(driverTarget.session_id, { reason: "workflow_resume" });
   }
 
-  return new WorkflowRunHandle(client, options.actor, driverTarget, v.ref, runId);
+  return new WorkflowRunHandle(client, options.actor, driverTarget, v.ref, runId, newlyAccepted);
 }
 
 // ── Graph Evaluator (executes inside RuntimeWorker, occupying 0 LLM slots) ──
@@ -770,6 +860,70 @@ export interface WorkflowDriverExecutionOutcome {
   structuredOutput: WorkflowResult;
   errorCode: string | null;
   errorDetail: string | null;
+  isResume: boolean;
+  deliverInputRef: InputRef | null;
+}
+
+export interface ExtractedWorkflowResume {
+  resume: Record<string, unknown>;
+  inputRef: InputRef;
+}
+
+/**
+ * Extract a `workflow_resume` payload and its exact `InputRef` from a claimed driver batch,
+ * strictly ignoring co-claimed `workflow_node_result` (e.g. late wake=0 leaf completions)
+ * so merged inbox text never breaks JSON parsing or shifts `deliverInputRef` (POST-299-P1-7).
+ */
+export function extractWorkflowResumeFromBatch(batch: ClaimedBatch): ExtractedWorkflowResume | null {
+  if (Array.isArray(batch.claimedInputs) && batch.claimedInputs.length > 0) {
+    let matched: ExtractedWorkflowResume | null = null;
+    for (const item of batch.claimedInputs) {
+      if (item.kind !== "user" && item.kind !== "workflow_continue") continue;
+      try {
+        const parsed = JSON.parse(item.contentJson) as Record<string, unknown>;
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          !Array.isArray(parsed) &&
+          parsed.workflow_resume &&
+          typeof parsed.workflow_resume === "object" &&
+          !Array.isArray(parsed.workflow_resume)
+        ) {
+          matched = {
+            resume: parsed.workflow_resume as Record<string, unknown>,
+            inputRef: item.ref,
+          };
+        }
+      } catch {
+        // Non-JSON user/continue payload (e.g. initial plain-text workflow input)
+      }
+    }
+    return matched;
+  }
+
+  // Fallback for synthetic ClaimedBatch fixtures without claimedInputs
+  try {
+    const parsedBody = JSON.parse(batch.mergedUserText) as Record<string, unknown>;
+    if (
+      parsedBody &&
+      typeof parsedBody === "object" &&
+      !Array.isArray(parsedBody) &&
+      parsedBody.workflow_resume &&
+      typeof parsedBody.workflow_resume === "object" &&
+      !Array.isArray(parsedBody.workflow_resume)
+    ) {
+      const ref = batch.inputRefs[batch.inputRefs.length - 1];
+      if (ref) {
+        return {
+          resume: parsedBody.workflow_resume as Record<string, unknown>,
+          inputRef: ref,
+        };
+      }
+    }
+  } catch {
+    // initial non-JSON run input
+  }
+  return null;
 }
 
 export async function executeWorkflowDriverBatch(
@@ -784,24 +938,33 @@ export async function executeWorkflowDriverBatch(
   const wfCfg = batch.descriptor.config.workflow as Record<string, unknown>;
   const spec = WorkflowSpec.fromJson(wfCfg.spec as Record<string, unknown>);
 
-  // Parse whether this turn is an initial run or a `workflow_resume`
-  let resumeReq: { node_id: string; message: string; invalidated: string[] } | null = null;
-  try {
-    const parsedBody = JSON.parse(batch.mergedUserText) as Record<string, unknown>;
-    if (parsedBody?.workflow_resume && typeof parsedBody.workflow_resume === "object") {
-      const wr = parsedBody.workflow_resume as Record<string, unknown>;
-      const nodeId = String(wr.node_id ?? "");
-      const explicitInv = Array.isArray(wr.invalidated) ? wr.invalidated.map(String) : [];
-      const computedInv =
-        explicitInv.length > 0 ? explicitInv : [...planContinuation(spec, nodeId).invalidated];
-      resumeReq = {
-        node_id: nodeId,
-        message: String(wr.message ?? ""),
-        invalidated: computedInv,
-      };
-    }
-  } catch {
-    resumeReq = null;
+  // Parse whether this turn is an initial run or a `workflow_resume` (ignoring late workflow_node_result rows)
+  let resumeReq: {
+    node_id: string;
+    message: string;
+    invalidated: string[];
+    resume_meta: Record<string, unknown> | null;
+    inputRef: InputRef;
+  } | null = null;
+  const extractedResume = extractWorkflowResumeFromBatch(batch);
+  if (extractedResume) {
+    const wr = extractedResume.resume;
+    const nodeId = String(wr.node_id ?? "");
+    const explicitInv = Array.isArray(wr.invalidated) ? wr.invalidated.map(String) : [];
+    const computedInv =
+      explicitInv.length > 0 ? explicitInv : [...planContinuation(spec, nodeId).invalidated];
+    const rawMeta = wr.resume_meta;
+    const resumeMeta =
+      rawMeta && typeof rawMeta === "object" && !Array.isArray(rawMeta)
+        ? (rawMeta as Record<string, unknown>)
+        : null;
+    resumeReq = {
+      node_id: nodeId,
+      message: String(wr.message ?? ""),
+      invalidated: computedInv,
+      resume_meta: resumeMeta,
+      inputRef: extractedResume.inputRef,
+    };
   }
 
   let runDoc = await getJournalEntry<WorkflowRunJournalRecord>(store, driverSid, workflowRunKey(runId));
@@ -838,6 +1001,7 @@ export async function executeWorkflowDriverBatch(
           node_id: resumeReq.node_id,
           invalidated: [...resumeReq.invalidated],
           resume_send_index: batch.sendIndex,
+          ...(resumeReq.resume_meta ? { resume_meta: resumeReq.resume_meta } : {}),
         },
       };
       await putFencedJournalEntry(store, driverSid, batch.ownerEpoch, workflowRunKey(runId), resumedRunDoc);
@@ -866,6 +1030,7 @@ export async function executeWorkflowDriverBatch(
     }
     if (
       rec.session_id &&
+      rec.status === "completed" &&
       (resumeReq === null || !invalidatedSet.has(rec.path) || rec.continuation >= continuationSeq)
     ) {
       lastSessionByScopedNode.set(scopedSessionKey(rec.path, rec.iteration_path ?? []), rec.session_id);
@@ -893,11 +1058,7 @@ export async function executeWorkflowDriverBatch(
   let totalUsage = normalizeUsage(rawSavedUsage ?? emptyUsage());
 
   const checkBudget = (): void => {
-    if (!spec.budget) return;
-    const maxTokens = typeof spec.budget.max_tokens === "number" ? spec.budget.max_tokens : null;
-    if (maxTokens !== null && maxTokens > 0 && (totalUsage.total_tokens ?? 0) >= maxTokens) {
-      throw new Error(`workflow budget exceeded: ${totalUsage.total_tokens ?? 0} >= ${maxTokens} tokens`);
-    }
+    checkBudgetExhausted(spec.budget as Record<string, unknown> | null | undefined, totalUsage);
   };
 
   const driverActor = createTrustedActor(batch.tenantId, batch.principalId, driverSid);
@@ -1040,6 +1201,16 @@ export async function executeWorkflowDriverBatch(
         const wfAllowedSet = Array.isArray(wfAllowedRaw)
           ? new Set(wfAllowedRaw.filter((t): t is string => typeof t === "string"))
           : null;
+        const wfExcludedRaw = (batch.descriptor.config.workflow as Record<string, unknown> | undefined)
+          ?.tool_exclude;
+        const wfExcludedSet = Array.isArray(wfExcludedRaw)
+          ? new Set(
+              wfExcludedRaw
+                .filter((t): t is string => typeof t === "string")
+                .map((t) => t.trim())
+                .filter(Boolean),
+            )
+          : null;
         const nodeSpecTools = Array.isArray(node.spec.tools)
           ? node.spec.tools.filter((t): t is string => typeof t === "string")
           : null;
@@ -1050,6 +1221,26 @@ export async function executeWorkflowDriverBatch(
           effectiveLeafTools = [...wfAllowedSet];
         } else if (nodeSpecTools !== null) {
           effectiveLeafTools = [...nodeSpecTools];
+        }
+        if (effectiveLeafTools !== undefined && wfExcludedSet && wfExcludedSet.size > 0) {
+          effectiveLeafTools = effectiveLeafTools.filter((t) => !wfExcludedSet.has(t));
+        }
+
+        const wfAllowedSkillsRaw = (batch.descriptor.config.workflow as Record<string, unknown> | undefined)
+          ?.allowed_skills;
+        const wfAllowedSkillSet = Array.isArray(wfAllowedSkillsRaw)
+          ? new Set(wfAllowedSkillsRaw.filter((s): s is string => typeof s === "string"))
+          : null;
+        const nodeSpecSkills = Array.isArray(node.spec.skills)
+          ? node.spec.skills.filter((s): s is string => typeof s === "string")
+          : null;
+        let effectiveLeafSkills: string[] | undefined;
+        if (wfAllowedSkillSet !== null && nodeSpecSkills !== null) {
+          effectiveLeafSkills = nodeSpecSkills.filter((s) => wfAllowedSkillSet.has(s));
+        } else if (wfAllowedSkillSet !== null) {
+          effectiveLeafSkills = [...wfAllowedSkillSet];
+        } else if (nodeSpecSkills !== null) {
+          effectiveLeafSkills = [...nodeSpecSkills];
         }
 
         const rawLeafPrompt = unescapeWorkflowInputValue(
@@ -1075,7 +1266,8 @@ export async function executeWorkflowDriverBatch(
             system_prompt: rawLeafPrompt,
             ...(rawLeafPrefix ? { system_prompt_prefix: rawLeafPrefix } : {}),
             ...(effectiveLeafTools !== undefined ? { tools: effectiveLeafTools } : {}),
-            ...(Array.isArray(node.spec.skills) ? { skills: node.spec.skills } : {}),
+            ...(wfExcludedSet && wfExcludedSet.size > 0 ? { excluded_tools: [...wfExcludedSet].sort() } : {}),
+            ...(effectiveLeafSkills !== undefined ? { skills: effectiveLeafSkills } : {}),
             ...(typeof node.spec.model === "string" && node.spec.model ? { model: node.spec.model } : {}),
             ...(typeof node.spec.max_rounds === "number" ? { max_rounds: node.spec.max_rounds } : {}),
             ...(typeof node.spec.max_tokens === "number" ? { max_tokens: node.spec.max_tokens } : {}),
@@ -1107,6 +1299,23 @@ export async function executeWorkflowDriverBatch(
       }
 
       activeLeaves.add(leafTarget);
+      // Record running leaf immediately in workflow:node journal (GATE-299-W1 P1-1) so ps <run_id>,
+      // send --steer, logs, and kill --node can address actively running leaf sessions.
+      const nKey = workflowNodeKey(batch.target, runId, [node.id], iterPath, attempt, continuationSeq);
+      const runningNodeRec: WorkflowNodeJournalRecord = {
+        path: node.id,
+        iteration_path: [...iterPath],
+        session_id: leafTarget.session_id,
+        status: "running",
+        final_text: "",
+        structured_output: null,
+        attempt,
+        continuation: continuationSeq,
+        error: null,
+        updated_at_ms: Date.now(),
+      };
+      await putFencedJournalEntry(store, driverSid, batch.ownerEpoch, nKey, runningNodeRec);
+
       let leafResult: Awaited<ReturnType<RuntimeClient["wait"]>>;
       // Apply run-level wall-clock deadline when spec.timeoutS is set; do NOT impose an arbitrary 120s cap otherwise.
       const runDeadlineMs =
@@ -1131,6 +1340,12 @@ export async function executeWorkflowDriverBatch(
               cancelBy: "subtree",
             })
             .catch(() => {});
+          await putFencedJournalEntry(store, driverSid, batch.ownerEpoch, nKey, {
+            ...runningNodeRec,
+            status: execSignal.aborted ? "cancelled" : "failed",
+            error: waitErr instanceof WaitTimeout ? "workflow timeout" : "workflow cancelled",
+            updated_at_ms: Date.now(),
+          }).catch(() => {});
           if (execSignal.aborted) {
             throw new WorkflowCancelledError();
           }
@@ -1184,8 +1399,7 @@ export async function executeWorkflowDriverBatch(
       };
       lastAgentRes = agentRes;
 
-      // Owner-epoch-fenced per-node journal write under workflow:node:<sha256>
-      const nKey = workflowNodeKey(batch.target, runId, [node.id], iterPath, attempt, continuationSeq);
+      // Owner-epoch-fenced per-node journal update under workflow:node:<sha256>
       const jRec: WorkflowNodeJournalRecord = {
         path: node.id,
         iteration_path: [...iterPath],
@@ -1523,5 +1737,7 @@ export async function executeWorkflowDriverBatch(
     structuredOutput: wfResult,
     errorCode,
     errorDetail,
+    isResume: resumeReq !== null,
+    deliverInputRef: resumeReq !== null ? resumeReq.inputRef : null,
   };
 }

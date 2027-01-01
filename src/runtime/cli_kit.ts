@@ -27,6 +27,7 @@ export interface TokenizeOptions {
   toolName?: string;
   maxBytes?: number;
   maxTokens?: number;
+  maxBytesHint?: string;
 }
 
 /**
@@ -36,6 +37,8 @@ export function tokenizeVirtualCli(command: string, options: TokenizeOptions = {
   const toolName = options.toolName ?? "agent_ctl";
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_CLI_COMMAND_BYTES;
   const maxTokens = options.maxTokens ?? DEFAULT_MAX_CLI_TOKENS;
+  const maxBytesHint =
+    options.maxBytesHint ?? "Put long task text in the 'input' parameter or use '--task-file'.";
 
   if (typeof command !== "string") {
     throw new VirtualCliError("invalid_command", `${toolName}: command must be a string`);
@@ -44,7 +47,7 @@ export function tokenizeVirtualCli(command: string, options: TokenizeOptions = {
   if (byteLen > maxBytes) {
     throw new VirtualCliError(
       "command_too_long",
-      `${toolName}: command exceeds ${maxBytes} bytes (got ${byteLen} bytes). Put long task text in the 'input' parameter or use '--task-file'.`,
+      `${toolName}: command exceeds ${maxBytes} bytes (got ${byteLen} bytes). ${maxBytesHint}`,
     );
   }
 
@@ -208,8 +211,10 @@ export interface CliFlagSpec {
   /** Canonical flag name including leading dashes (e.g. `"--role"`, `"--bg"`). */
   readonly name: string;
   readonly type: "boolean" | "string" | "number";
-  /** Multi-value string flag supporting both comma-separated and repeated invocations. */
+  /** Multi-value string flag supporting repeated invocations (and comma-splitting unless `splitComma === false`). */
   readonly multi?: boolean;
+  /** Whether a `multi` string flag splits values on commas (default `true`; set `false` for `--arg k=v`). */
+  readonly splitComma?: boolean;
   readonly aliases?: readonly string[];
   readonly description?: string;
   readonly valueHint?: string;
@@ -229,6 +234,7 @@ export interface CliAppSpec {
   readonly toolName: string;
   readonly summary: string;
   readonly stripPrefixes?: readonly string[];
+  readonly helpNameWidth?: number;
   readonly subcommands: readonly CliSubcommandSpec[];
 }
 
@@ -304,11 +310,15 @@ export function parseSubcommandFlags(
     }
     if (spec.multi) {
       const prev = Array.isArray(flags[spec.name]) ? (flags[spec.name] as string[]) : [];
-      const parts = rawVal
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      flags[spec.name] = [...prev, ...parts];
+      if (spec.splitComma === false) {
+        flags[spec.name] = rawVal.length > 0 ? [...prev, rawVal] : prev;
+      } else {
+        const parts = rawVal
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        flags[spec.name] = [...prev, ...parts];
+      }
       return;
     }
     flags[spec.name] = rawVal;
@@ -472,10 +482,12 @@ export function renderCliHelp(appSpec: CliAppSpec, subSpec?: CliSubcommandSpec |
     return lines.join("\n");
   }
 
+  const maxNameLen = appSpec.subcommands.reduce((m, s) => Math.max(m, s.name.length), 0);
+  const colWidth = appSpec.helpNameWidth ?? Math.max(8, maxNameLen);
   const lines: string[] = [
     `${appSpec.toolName} — ${appSpec.summary}`,
     "Subcommands:",
-    ...appSpec.subcommands.map((s) => `  ${s.name.padEnd(8)} ${s.summary}`),
+    ...appSpec.subcommands.map((s) => `  ${s.name.padEnd(colWidth)} ${s.summary}`),
     `Run '<subcommand> --help' for detailed flags and examples.`,
   ];
   return lines.join("\n");

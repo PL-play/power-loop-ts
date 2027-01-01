@@ -837,6 +837,46 @@ export class SessionStore {
     );
   }
 
+  /**
+   * Index-friendly direct child `workflow_driver` listing (`ORDER BY created_at DESC LIMIT ?`,
+   * Design 299 / Spec 09 §2.6) avoiding 200-row historical blindness.
+   */
+  async listWorkflowDrivers(
+    parentSessionId: string,
+    options: { activeOnly?: boolean; limit?: number } = {},
+    reader: SqlExecutor = this.db,
+  ): Promise<Row[]> {
+    const limit = Math.max(1, Math.min(options.limit ?? 30, 200));
+    const activeSql = options.activeOnly
+      ? " AND lifecycle='open' AND execution_state IN ('queued','running')"
+      : "";
+    return reader.fetchall(
+      `SELECT session_id,parent_session_id,root_session_id,depth,session_kind,lifecycle,` +
+        "execution_state,send_index,pending_count,wake_pending_count,cancel_propagation," +
+        "start_input_message_id,tenant_id,principal_id," +
+        `descriptor_json,result_route_json,created_at,updated_at FROM ${this.t.sessions} ` +
+        `WHERE parent_session_id=? AND session_kind='workflow_driver'${activeSql} ` +
+        "ORDER BY created_at DESC, session_id DESC LIMIT ?",
+      [parentSessionId, limit],
+    );
+  }
+
+  /** Direct lookup of a parent's child `workflow_driver` by `run_id` (`start_input_message_id`). */
+  async getWorkflowDriverByRunId(
+    parentSessionId: string,
+    runId: string,
+    reader: SqlExecutor = this.db,
+  ): Promise<Row | null> {
+    return reader.fetchone(
+      `SELECT session_id,parent_session_id,root_session_id,depth,session_kind,lifecycle,` +
+        "execution_state,send_index,pending_count,wake_pending_count,cancel_propagation," +
+        "start_input_message_id,tenant_id,principal_id," +
+        `descriptor_json,result_route_json,created_at,updated_at FROM ${this.t.sessions} ` +
+        "WHERE parent_session_id=? AND session_kind='workflow_driver' AND start_input_message_id=?",
+      [parentSessionId, runId],
+    );
+  }
+
   private mapStoredMessage(r: Row): StoredMessage {
     return {
       id: asInt(r.id),

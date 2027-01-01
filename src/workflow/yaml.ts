@@ -158,7 +158,6 @@ const JOB_KEYS = new Set([
   "system-prompt-prefix",
   "system_prompt_prefix",
 ]);
-const INLINE_ONLY_KEYS = new Set(["tools", "role-mode", "skills", "outputs"]);
 const OUT_TYPES = new Set(["string", "number", "integer", "boolean", "array", "object"]);
 const RETRY_TRIGGERS = new Set(["failed", "empty", "hit_round_limit"]);
 const LOOP_OUTPUTS: Record<string, { type: string; description?: string }> = {
@@ -186,6 +185,8 @@ export class WorkflowYamlError extends PowerLoopError {
 export interface CompileWorkflowYamlOptions {
   outputMode?: "text" | "file";
   fileResolver?: (path: string) => string;
+  /** Optional pre-collected per-path read/security errors so `check` aggregates every `uses: file:` failure in one pass. */
+  fileErrors?: ReadonlyMap<string, string>;
   args?: Record<string, unknown>;
   /** Optional dependency-closed subset of job IDs to compile. */
   path?: readonly string[] | null;
@@ -234,6 +235,32 @@ interface ParsedLoop {
 
 function outputPath(jobId: string): string {
   return `outputs/${jobId}.md`;
+}
+
+function formatWorkflowInputValue(v: unknown): string {
+  return typeof v === "object" && v !== null ? JSON.stringify(v) : String(v);
+}
+
+function isSafeWorkspaceMdRelPath(relPath: string): boolean {
+  if (!relPath || relPath.includes("\0")) return false;
+  if (relPath.startsWith("@") && !relPath.startsWith("@workspace/")) {
+    return false;
+  }
+  const normalized = relPath.startsWith("@workspace/") ? relPath.slice("@workspace/".length) : relPath;
+  if (
+    !normalized ||
+    normalized.startsWith("/") ||
+    normalized.startsWith("\\") ||
+    normalized.startsWith("~") ||
+    /^[A-Za-z]:/.test(normalized)
+  ) {
+    return false;
+  }
+  const segs = normalized.replaceAll("\\", "/").split("/");
+  if (segs.some((s) => s === ".." || s === ".git")) {
+    return false;
+  }
+  return normalized.toLowerCase().endsWith(".md");
 }
 
 function parseLiteral(lit: string): unknown {
@@ -614,7 +641,7 @@ export function compileWorkflowYaml(
           : v != null;
         if (hasDefault) {
           const defVal = isObj ? (v as Record<string, unknown>).default : v;
-          inputDefaults.set(k, String(defVal));
+          inputDefaults.set(k, formatWorkflowInputValue(defVal));
         } else {
           requiredInputs.add(k);
           inputDefaults.set(k, "");
@@ -626,7 +653,7 @@ export function compileWorkflowYaml(
     for (const [k, v] of Object.entries(options.args)) {
       if (v != null) {
         requiredInputs.delete(k);
-        inputDefaults.set(k, String(v));
+        inputDefaults.set(k, formatWorkflowInputValue(v));
       }
     }
   }
@@ -676,13 +703,35 @@ export function compileWorkflowYaml(
 
     const uses = hasUses ? String(jObj.uses).trim() : null;
     if (uses && !uses.startsWith("skill:") && !uses.startsWith("file:")) {
-      problems.push(`${where}.uses: must start with 'skill:' or 'file:'`);
+      problems.push(`${where}.uses: must start with 'file:' (or use inline 'prompt:')`);
     }
     if (uses?.startsWith("skill:")) {
-      for (const k of INLINE_ONLY_KEYS) {
-        if (Object.hasOwn(jObj, k)) {
-          problems.push(`${where}.${k}: not allowed on platform-pinned 'uses: skill:' roles`);
-        }
+      problems.push(
+        `${where}.uses: '${uses}' is not supported; use inline 'prompt:' or a workspace Markdown charter via 'uses: file:<path>.md'.`,
+      );
+    }
+    if (uses?.startsWith("file:")) {
+      const relPath = uses.slice("file:".length).trim();
+      const normalizedRel = relPath.startsWith("@workspace/") ? relPath.slice("@workspace/".length) : relPath;
+      if (!relPath || !normalizedRel) {
+        problems.push(`${where}.uses: 'file:' requires a workspace-relative .md path`);
+      } else if (
+        relPath.includes("\0") ||
+        (relPath.startsWith("@") && !relPath.startsWith("@workspace/")) ||
+        normalizedRel.startsWith("/") ||
+        normalizedRel.startsWith("\\") ||
+        normalizedRel.startsWith("~") ||
+        /^[A-Za-z]:/.test(normalizedRel) ||
+        normalizedRel
+          .replaceAll("\\", "/")
+          .split("/")
+          .some((s) => s === ".." || s === ".git")
+      ) {
+        problems.push(
+          `${where}.uses: file reference '${relPath}' escapes workspace or targets forbidden path`,
+        );
+      } else if (!normalizedRel.toLowerCase().endsWith(".md")) {
+        problems.push(`${where}.uses: file reference '${relPath}' must be a Markdown (.md) file`);
       }
     }
 
@@ -1161,11 +1210,26 @@ export function compileWorkflowYaml(
     const id = job.id;
     let sysPrompt = "";
     if (job.uses?.startsWith("skill:")) {
-      sysPrompt = `charter:${job.uses}`;
+      // Fail-Closed diagnostic already appended during job validation above (never emit charter:skill: sentinel).
     } else if (job.uses?.startsWith("file:")) {
       const relPath = job.uses.slice("file:".length).trim();
-      const rawBody = options.fileResolver ? options.fileResolver(relPath) : `file:${relPath}`;
-      sysPrompt = interpolateInputs(rawBody, inputDefaults, `jobs.${id}.uses`, problems);
+      const preErr = relPath ? options.fileErrors?.get(relPath) : undefined;
+      if (preErr) {
+        problems.push(`jobs.${id}.uses: ${preErr}`);
+      } else if (isSafeWorkspaceMdRelPath(relPath)) {
+        if (!options.fileResolver) {
+          problems.push(
+            `jobs.${id}.uses: workspace file reference '${job.uses}' is disabled or no fileResolver is configured`,
+          );
+        } else {
+          try {
+            const rawBody = options.fileResolver(relPath);
+            sysPrompt = interpolateInputs(rawBody, inputDefaults, `jobs.${id}.uses`, problems);
+          } catch (err) {
+            problems.push(`jobs.${id}.uses: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      }
     } else if (job.prompt !== null) {
       sysPrompt = interpolateInputs(job.prompt, inputDefaults, `jobs.${id}.prompt`, problems);
     }

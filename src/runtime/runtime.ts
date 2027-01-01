@@ -11,7 +11,7 @@ import type { DefinitionLookup } from "./definition_lookup.js";
 import type { RuntimeFactory } from "./factory.js";
 import { StoreTimerBackend, type TimerBackend, TimerRunner } from "./timers.js";
 import { InMemoryWakeTransport, type WakeTransport } from "./wake_transport.js";
-import { RuntimeWorker, type ShutdownResult } from "./worker.js";
+import { RuntimeWorker, type ShutdownResult, type WorkflowDriverSettledEvent } from "./worker.js";
 
 const PROCESS_BOOT_ID = `boot_${randomBytes(8).toString("hex")}`;
 
@@ -33,6 +33,7 @@ export interface RuntimeOptions {
   hooks?: AgentHooks | null;
   eventBus?: AgentEventBus | null;
   definitionLookup?: DefinitionLookup | null;
+  onWorkflowDriverSettled?: ((event: WorkflowDriverSettledEvent) => void | Promise<void>) | null;
 }
 
 export class Runtime {
@@ -54,6 +55,7 @@ export class Runtime {
   readonly timers: TimerRunner | null;
   readonly hooks: AgentHooks | null;
   readonly definitionLookup: DefinitionLookup | null;
+  readonly onWorkflowDriverSettled: ((event: WorkflowDriverSettledEvent) => void | Promise<void>) | null;
   private closed = false;
 
   constructor(options: RuntimeOptions) {
@@ -96,6 +98,7 @@ export class Runtime {
     this.hooks = options.hooks ?? null;
     this.timerBackend = timersEnabled ? (options.timerBackend ?? new StoreTimerBackend(this.store)) : null;
     this.definitionLookup = options.definitionLookup ?? null;
+    this.onWorkflowDriverSettled = options.onWorkflowDriverSettled ?? null;
     this.timers = timersEnabled
       ? new TimerRunner({
           store: this.store,

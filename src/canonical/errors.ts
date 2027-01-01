@@ -27,6 +27,7 @@ export type RuntimeErrorCode =
   | "timer_limit_reached"
   | "unsafe_test_dsn"
   | "workflow_continuation_broken"
+  | "workflow_export_path_exists"
   | "workflow_journal_missing"
   | "workflow_origin_missing"
   | "workflow_result_source_not_terminal"
