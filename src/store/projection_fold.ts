@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomHex } from "#platform";
 import { foldDedupHash } from "../canonical/hashes.js";
 import { CHARS_PER_TOKEN, estimateMessageTokens, estimateTextTokens } from "../core/budget.js";
 
@@ -103,7 +103,7 @@ export function updateFoldStats(
   const tokenDelta = Math.trunc(options.tokenDelta ?? 0);
   const rowDelta = Math.trunc(options.rowDelta ?? 2);
   const maxKeys = options.maxKeys ?? FOLD_DEDUP_MAX_KEYS;
-  const revision = randomBytes(8).toString("hex");
+  const revision = randomHex(8);
 
   if (options.compactReset) {
     const out: FoldStats = {
@@ -188,7 +188,7 @@ export function invalidFoldStats(): FoldStats {
     maximum: 0,
     compact_to_send: null,
     dedup: {},
-    revision: randomBytes(8).toString("hex"),
+    revision: randomHex(8),
     invalid: true,
   };
 }

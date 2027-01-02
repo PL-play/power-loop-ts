@@ -1,4 +1,4 @@
-import { AsyncLocalStorage } from "node:async_hooks";
+import { createContextStore } from "#platform";
 import type { RuntimeDescriptor } from "../canonical/descriptors.js";
 import type { PricingSpec } from "../llm/pricing.js";
 import { type LLMTool, ToolNotFound, ToolValidationError } from "../llm/types.js";
@@ -70,7 +70,7 @@ export interface ToolRuntimeContext {
   readonly messagedTargets?: Set<string> | null;
 }
 
-const toolContextStorage = new AsyncLocalStorage<ToolRuntimeContext>();
+const toolContextStorage = createContextStore<ToolRuntimeContext>();
 
 export function runWithToolRuntimeContext<T>(ctx: ToolRuntimeContext, fn: () => T): T {
   return toolContextStorage.run(ctx, fn);

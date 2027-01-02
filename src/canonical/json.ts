@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "#platform";
 import { RuntimeRequestError } from "./errors.js";
 
 /**
@@ -115,7 +115,7 @@ export function pythonDefaultSortedJson(value: unknown): string {
 }
 
 export function sha256Canonical(value: unknown): string {
-  return createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
+  return sha256Hex(canonicalJson(value));
 }
 
 function deepFreeze<T>(value: T): T {

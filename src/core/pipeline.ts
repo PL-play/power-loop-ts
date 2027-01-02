@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUuid } from "#platform";
 import type { RuntimeDescriptor } from "../canonical/descriptors.js";
 import { CancellationRequested, SessionLeaseLost } from "../canonical/errors.js";
 import type { TerminalStatus } from "../canonical/identifiers.js";
@@ -31,12 +31,6 @@ import {
 import type { ClaimedBatch, FinalBatch, RuntimeInputStore } from "../store/runtime_input_store.js";
 import type { SessionStore } from "../store/session_store.js";
 import type { RuntimeEnv } from "../tools/env.js";
-import {
-  discardQueuedImages,
-  drainQueuedImages,
-  runWithImageQueueKey,
-  runWithModelVisionCapability,
-} from "../tools/image_recall.js";
 import type { NotesPolicy } from "../tools/notes.js";
 import { CHARS_PER_TOKEN, estimateTextTokens, estimateTokens } from "./budget.js";
 import { buildCompactNoteMessage, type CompactionPlan, type Compactor, DefaultCompactor } from "./compact.js";
@@ -68,6 +62,12 @@ import {
   type ToolsBatchAfterCtx,
   type ToolsBatchBeforeCtx,
 } from "./hooks.js";
+import {
+  discardQueuedImages,
+  drainQueuedImages,
+  runWithImageQueueKey,
+  runWithModelVisionCapability,
+} from "./image_queue.js";
 import { type MemoryProvider, MemoryRecallHook } from "./memory.js";
 import {
   clearPassRequest,
@@ -1065,7 +1065,7 @@ export class AgentPipeline {
       ? ctx.store
         ? `${ctx.store.storeId}\0${ctx.sessionId}`
         : ctx.sessionId
-      : `__ephemeral_${randomUUID()}__`;
+      : `__ephemeral_${randomUuid()}__`;
     return runWithPassTurnScope(() =>
       runWithModelVisionCapability(seesImages, () =>
         runWithImageQueueKey(imageQueueKey, () => this.executeLoopInner(ctx, imageQueueKey)),
@@ -1131,7 +1131,7 @@ export class AgentPipeline {
     const insendDistillTokens = this.config.insendDistillTokens ?? null;
     const insendDistillHotTail = Math.max(0, Math.trunc(this.config.insendDistillHotTail ?? 4));
     const keepToolsSet = new Set(this.config.insendDistillKeepTools ?? []);
-    const memoryRunKey = `${sessionId ?? "__ephemeral__"}:${randomUUID()}`;
+    const memoryRunKey = `${sessionId ?? "__ephemeral__"}:${randomUuid()}`;
     const execRole: ToolExecutionRole | null =
       this.config.role ?? (this.descriptor?.config?.workflow_node ? "workflow_node" : null);
 

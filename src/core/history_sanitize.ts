@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "#platform";
 import type { LLMContent, LLMMessage, LLMToolCall } from "../llm/types.js";
 import {
   canonicalCompactJson,
@@ -9,10 +9,6 @@ import {
 } from "./projection.js";
 
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
-
-function sha256Hex(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
-}
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;

@@ -1,7 +1,9 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
-import { getRuntimeEnv } from "../tools/env.js";
-import { isLocalFileBackend, lexicalCanonicalizePath } from "../tools/file_backend.js";
+import {
+  bytesToBase64,
+  normalizeAttachmentPath,
+  readDefaultAttachmentBytesAsync,
+  readLocalAttachmentBytesSync,
+} from "#platform";
 import type { ModelCapabilities } from "./capabilities.js";
 
 export type AttachmentReader = (ref: AttachmentRef) => Promise<Uint8Array | null>;
@@ -51,27 +53,25 @@ export const RAW_IMAGE_PLACEHOLDER =
   "[图片——**当前模型看不了图片，你没有看到它的内容**。不要凭空描述这张图；" +
   "需要知道图里有什么，就用能看图的工具，或请对方用文字说明。]";
 
+function pathBasename(filePath: string): string {
+  const normalized = filePath.replaceAll("\\", "/").replace(/\/+$/, "");
+  const idx = normalized.lastIndexOf("/");
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+function pathExtname(filePath: string): string {
+  const base = pathBasename(filePath);
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot) : "";
+}
+
 export function guessMimeType(filePath: string): string {
-  const ext = path.extname(filePath).toLowerCase();
+  const ext = pathExtname(filePath).toLowerCase();
   return EXT_MIME_MAP[ext] ?? "application/octet-stream";
 }
 
 export function createAttachmentRef(filePath: string, options: { ref?: string } = {}): AttachmentRef {
-  const trimmed = filePath.trim();
-  let normalized: string;
-  if (
-    trimmed.startsWith("@workspace/") ||
-    trimmed === "@workspace" ||
-    trimmed.startsWith("@home/") ||
-    trimmed === "@home"
-  ) {
-    normalized = trimmed;
-  } else {
-    const env = getRuntimeEnv();
-    normalized = isLocalFileBackend(env.fileBackend)
-      ? path.resolve(trimmed)
-      : lexicalCanonicalizePath(trimmed);
-  }
+  const normalized = normalizeAttachmentPath(filePath);
   const mimeType = guessMimeType(normalized);
   const kind: AttachmentRef["kind"] = mimeType.startsWith("image/")
     ? "image"
@@ -80,7 +80,7 @@ export function createAttachmentRef(filePath: string, options: { ref?: string } 
       : "other";
   return {
     path: normalized,
-    filename: path.basename(normalized),
+    filename: pathBasename(normalized),
     mime_type: mimeType,
     kind,
     ref: options.ref ?? "",
@@ -110,7 +110,7 @@ export function extractTextFromContent(content: unknown): string {
       parts.push(String(b.text ?? ""));
     } else if (b.type === "attachment") {
       const att = (b.attachment ?? {}) as Record<string, unknown>;
-      const filename = String(att.filename || path.basename(String(att.path || "attachment")));
+      const filename = String(att.filename || pathBasename(String(att.path || "attachment")));
       parts.push(`[Attached file: ${filename}]`);
     } else if ("text" in b) {
       parts.push(String(b.text ?? ""));
@@ -128,14 +128,23 @@ function normalizeImageMime(mimeType: string): string {
   return clean === "image/jpg" ? "image/jpeg" : clean;
 }
 
+function asciiSlice(buf: Uint8Array, start: number, end: number): string {
+  let out = "";
+  for (let i = start; i < end; i++) {
+    out += String.fromCharCode(buf[i]!);
+  }
+  return out;
+}
+
 /** Read pixel width/height from PNG/GIF/JPEG/WebP headers without native dependencies. */
-function readImageDimensions(buf: Buffer, mime: string): { width: number; height: number } | null {
+function readImageDimensions(buf: Uint8Array, mime: string): { width: number; height: number } | null {
   try {
-    if (mime === "image/png" && buf.length >= 24 && buf.toString("ascii", 1, 4) === "PNG") {
-      return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    if (mime === "image/png" && buf.length >= 24 && asciiSlice(buf, 1, 4) === "PNG") {
+      return { width: view.getUint32(16, false), height: view.getUint32(20, false) };
     }
-    if (mime === "image/gif" && buf.length >= 10 && buf.toString("ascii", 0, 3) === "GIF") {
-      return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+    if (mime === "image/gif" && buf.length >= 10 && asciiSlice(buf, 0, 3) === "GIF") {
+      return { width: view.getUint16(6, true), height: view.getUint16(8, true) };
     }
     if (mime === "image/jpeg" && buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
       let offset = 2;
@@ -148,7 +157,7 @@ function readImageDimensions(buf: Buffer, mime: string): { width: number; height
         if (marker === 0xd9 || marker === 0xda) break;
         if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
         if (offset + 2 > buf.length) break;
-        const segLen = buf.readUInt16BE(offset);
+        const segLen = view.getUint16(offset, false);
         if (segLen < 2 || offset + segLen > buf.length) break;
         const isSof =
           (marker >= 0xc0 && marker <= 0xc3) ||
@@ -156,7 +165,7 @@ function readImageDimensions(buf: Buffer, mime: string): { width: number; height
           (marker >= 0xc9 && marker <= 0xcb) ||
           (marker >= 0xcd && marker <= 0xcf);
         if (isSof && offset + 7 <= buf.length) {
-          return { height: buf.readUInt16BE(offset + 3), width: buf.readUInt16BE(offset + 5) };
+          return { height: view.getUint16(offset + 3, false), width: view.getUint16(offset + 5, false) };
         }
         offset += segLen;
       }
@@ -164,21 +173,21 @@ function readImageDimensions(buf: Buffer, mime: string): { width: number; height
     if (
       mime === "image/webp" &&
       buf.length >= 25 &&
-      buf.toString("ascii", 0, 4) === "RIFF" &&
-      buf.toString("ascii", 8, 12) === "WEBP"
+      asciiSlice(buf, 0, 4) === "RIFF" &&
+      asciiSlice(buf, 8, 12) === "WEBP"
     ) {
-      const chunk = buf.toString("ascii", 12, 16);
+      const chunk = asciiSlice(buf, 12, 16);
       if (chunk === "VP8X" && buf.length >= 30) {
         const w = 1 + (buf[24]! | (buf[25]! << 8) | (buf[26]! << 16));
         const h = 1 + (buf[27]! | (buf[28]! << 8) | (buf[29]! << 16));
         return { width: w, height: h };
       }
       if (chunk === "VP8L" && buf.length >= 25) {
-        const bits = buf.readUInt32LE(21);
+        const bits = view.getUint32(21, true);
         return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
       }
       if (chunk === "VP8 " && buf.length >= 30) {
-        return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+        return { width: view.getUint16(26, true) & 0x3fff, height: view.getUint16(28, true) & 0x3fff };
       }
     }
   } catch {
@@ -187,44 +196,10 @@ function readImageDimensions(buf: Buffer, mime: string): { width: number; height
   return null;
 }
 
-function readAttachmentBuffer(filePath: string): Buffer {
-  // Open non-blocking so named pipes (FIFOs) never hang the event loop before fstatSync rejects them.
-  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
-  const fd = fs.openSync(filePath, openFlags);
-  try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile()) {
-      throw new Error("Attachment path is not a regular file");
-    }
-    if (st.size > MAX_ATTACHMENT_BYTES) {
-      throw new Error(`Attachment exceeds maximum size (${MAX_ATTACHMENT_BYTES} bytes)`);
-    }
-    const chunks: Buffer[] = [];
-    let total = 0;
-    const scratch = Buffer.allocUnsafe(64 * 1024);
-    while (true) {
-      const n = fs.readSync(fd, scratch, 0, scratch.length, null);
-      if (n <= 0) break;
-      total += n;
-      if (total > MAX_ATTACHMENT_BYTES) {
-        throw new Error(`Attachment exceeds maximum size (${MAX_ATTACHMENT_BYTES} bytes)`);
-      }
-      chunks.push(Buffer.from(scratch.subarray(0, n)));
-    }
-    return total === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
-  } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // ignore close errors
-    }
-  }
-}
-
 function renderImageBuffer(
   ref: AttachmentRef,
   normMime: string,
-  buf: Buffer,
+  buf: Uint8Array,
   capabilities: ModelCapabilities,
 ): PreparedAttachment {
   if (buf.length > MAX_ATTACHMENT_BYTES) {
@@ -252,7 +227,7 @@ function renderImageBuffer(
       };
     }
   }
-  const url = `data:${normMime};base64,${buf.toString("base64")}`;
+  const url = `data:${normMime};base64,${bytesToBase64(buf)}`;
   return {
     ref,
     textFallback: "",
@@ -289,29 +264,13 @@ function renderImageAttachment(ref: AttachmentRef, capabilities: ModelCapabiliti
   const normMime = normalizeImageMime(ref.mime_type);
   if (capabilities.supportsImageInput === true && NATIVE_IMAGE_MIME_TYPES.has(normMime)) {
     try {
-      const buf = readAttachmentBuffer(ref.path);
+      const buf = readLocalAttachmentBytesSync(ref.path, MAX_ATTACHMENT_BYTES);
       return renderImageBuffer(ref, normMime, buf, capabilities);
     } catch {
       return unreadableImageFallback(ref);
     }
   }
   return unsupportedImageFallback(ref);
-}
-
-async function defaultAsyncAttachmentRead(ref: AttachmentRef): Promise<Uint8Array | null> {
-  const env = getRuntimeEnv();
-  if (!isLocalFileBackend(env.fileBackend)) {
-    const backend = env.effectiveFileBackend;
-    const target = backend.resolveTarget(ref.path, env, "read");
-    const st = await backend.stat(target);
-    if (!st || !st.isFile || st.size > MAX_ATTACHMENT_BYTES) {
-      return null;
-    }
-    const raw = await backend.readBytes(target, { maxBytes: MAX_ATTACHMENT_BYTES + 1 });
-    if (raw.length > MAX_ATTACHMENT_BYTES) return null;
-    return raw;
-  }
-  return readAttachmentBuffer(ref.path);
 }
 
 async function renderImageAttachmentAsync(
@@ -322,10 +281,11 @@ async function renderImageAttachmentAsync(
   const normMime = normalizeImageMime(ref.mime_type);
   if (capabilities.supportsImageInput === true && NATIVE_IMAGE_MIME_TYPES.has(normMime)) {
     try {
-      const raw = reader ? await reader(ref) : await defaultAsyncAttachmentRead(ref);
+      const raw = reader
+        ? await reader(ref)
+        : await readDefaultAttachmentBytesAsync(ref, MAX_ATTACHMENT_BYTES);
       if (raw == null) return unreadableImageFallback(ref);
-      const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-      return renderImageBuffer(ref, normMime, buf, capabilities);
+      return renderImageBuffer(ref, normMime, raw, capabilities);
     } catch {
       return unreadableImageFallback(ref);
     }
@@ -337,7 +297,7 @@ function parseAttachmentRefPayload(refPayload: Record<string, unknown>): Attachm
   const rawPath = String(refPayload.path ?? "");
   return {
     path: rawPath,
-    filename: String(refPayload.filename || path.basename(rawPath || "attachment")),
+    filename: String(refPayload.filename || pathBasename(rawPath || "attachment")),
     mime_type: String(refPayload.mime_type || guessMimeType(rawPath)),
     kind: (refPayload.kind as AttachmentRef["kind"]) || "other",
     ref: String(refPayload.ref ?? ""),

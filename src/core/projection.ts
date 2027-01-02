@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "#platform";
 import { canonicalJson, compareCodePoints } from "../canonical/json.js";
 import type { LLMMessage, LLMToolCall } from "../llm/types.js";
 import { type ProjectMessageRow, parseFoldStats, updateFoldStats } from "../store/projection_fold.js";
@@ -442,7 +442,7 @@ export function computeProjectionPolicyFingerprint(
     effectiveHotWindow,
     deduplicate,
   ];
-  const fingerprint = createHash("sha256").update(canonicalCompactJson(identity), "utf8").digest("hex");
+  const fingerprint = sha256Hex(canonicalCompactJson(identity));
   return {
     fingerprint,
     tag: fingerprint.slice(0, 16),

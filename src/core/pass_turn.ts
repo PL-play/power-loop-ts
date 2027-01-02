@@ -1,4 +1,4 @@
-import { AsyncLocalStorage } from "node:async_hooks";
+import { createContextStore } from "#platform";
 import type { ToolDefinition, ToolHandler, ToolRegistry } from "./tools.js";
 
 export const PASS_TURN_NAME = "pass_turn";
@@ -35,7 +35,7 @@ export interface PassTurnState {
   workTools: number;
 }
 
-const passTurnStorage = new AsyncLocalStorage<PassTurnState>();
+const passTurnStorage = createContextStore<PassTurnState>();
 
 export function runWithPassTurnScope<T>(fn: () => T): T {
   return passTurnStorage.run(

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex, utf8ByteLength } from "#platform";
 import { PowerLoopError } from "../canonical/errors.js";
 
 export class PricingError extends PowerLoopError {}
@@ -38,7 +38,7 @@ export function canonicalPricingJson(value: unknown): string {
 }
 
 export function ruleVersion(value: Record<string, unknown>): string {
-  return createHash("sha256").update(canonicalPricingJson(value), "utf8").digest("hex");
+  return sha256Hex(canonicalPricingJson(value));
 }
 
 function deepFreeze<T>(value: T): T {
@@ -61,7 +61,7 @@ export function pricingSnapshot(
     throw new PricingError("pricing_mapping_required");
   }
   const encoded = canonicalPricingJson(value);
-  if (options.maxBytes !== undefined && Buffer.byteLength(encoded, "utf8") > options.maxBytes) {
+  if (options.maxBytes !== undefined && utf8ByteLength(encoded) > options.maxBytes) {
     throw new PricingError("billing_receipt_raw_too_large");
   }
   return deepFreeze(JSON.parse(encoded) as Record<string, unknown>);

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "#platform";
 import type { RuntimeDescriptor } from "./descriptors.js";
 import { RuntimeRequestError } from "./errors.js";
 import {
@@ -213,5 +213,5 @@ export function workflowJournalNodeKey(
 
 export function foldDedupHash(key: unknown): string {
   const raw = typeof key === "string" ? key : pythonDefaultSortedJson(key);
-  return createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 12);
+  return sha256Hex(raw).slice(0, 12);
 }

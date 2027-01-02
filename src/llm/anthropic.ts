@@ -1,3 +1,4 @@
+import { isBrowser } from "#platform";
 import { coerceCapabilities, ModelCapabilities } from "./capabilities.js";
 import {
   type AttachmentReader,
@@ -545,6 +546,9 @@ export class AnthropicChatClient implements LLMService {
         "x-api-key": this.config.apiKey,
         "anthropic-version": this.config.anthropicVersion,
       });
+      if (isBrowser) {
+        headers.set("anthropic-dangerous-direct-browser-access", "true");
+      }
       for (const [hk, hv] of Object.entries(this.config.headers)) {
         headers.set(hk, hv);
       }

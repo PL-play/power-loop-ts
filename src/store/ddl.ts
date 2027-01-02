@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomHex } from "#platform";
 import type { DialectName } from "./db.js";
 
 export const CURRENT_SCHEMA_VERSION = 18 as const;
@@ -230,7 +230,7 @@ export function provisioningDdl(dialect: DialectName, prefix: string, storeId?: 
   const opts = dialect === "mysql" ? " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4" : "";
   const insert = dialect === "mysql" ? "INSERT IGNORE" : "INSERT";
   const conflict = dialect === "mysql" ? "" : " ON CONFLICT(id) DO NOTHING";
-  const resolvedStoreId = storeId ?? `store_${randomBytes(16).toString("hex")}`;
+  const resolvedStoreId = storeId ?? `store_${randomHex(16)}`;
   return [
     `CREATE TABLE IF NOT EXISTS ${vtable} (id INTEGER PRIMARY KEY CHECK (id=1), version INTEGER NOT NULL, store_id ${sid} NOT NULL, protocol_version INTEGER NOT NULL)${opts}`,
     ...sessionNativeDdl(dialect, prefix),

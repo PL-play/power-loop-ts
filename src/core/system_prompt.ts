@@ -1,6 +1,4 @@
-import { getRuntimeEnv } from "../tools/env.js";
-import { isLocalFileBackend } from "../tools/file_backend.js";
-import { loadSkillDescriptionsAsync, SkillLoader } from "../tools/skills.js";
+import { loadLocalSkillDescriptionsSync, loadSkillDescriptionsAsync } from "#platform";
 import type { ToolDefinition, ToolRegistry } from "./tools.js";
 
 export interface SystemPromptContext {
@@ -293,14 +291,12 @@ export function buildSkillSection(
     return rendered ?? "";
   }
   if (!skillsDir) return "";
-  if (!isLocalFileBackend(getRuntimeEnv().fileBackend)) {
-    return "";
-  }
   try {
-    const loader = new SkillLoader(skillsDir);
+    const loaded = loadLocalSkillDescriptionsSync(skillsDir);
+    if (!loaded) return "";
     const rendered = sectionSkills({
-      skillsDir: loader.skillsDir,
-      skillDescriptions: loader.getDescriptions(),
+      skillsDir: loaded.skillsDir,
+      skillDescriptions: loaded.descriptions,
       toolDefinitions: options.toolRegistry ?? undefined,
     });
     return rendered ?? "";
@@ -315,11 +311,11 @@ export async function buildSkillSectionAsync(
 ): Promise<string> {
   if (!skillsDir) return "";
   try {
-    const { skillsDir: resolvedDir, descriptions } = await loadSkillDescriptionsAsync(skillsDir);
-    if (!descriptions || descriptions === "(no skills available)") return "";
+    const loaded = await loadSkillDescriptionsAsync(skillsDir);
+    if (!loaded || !loaded.descriptions || loaded.descriptions === "(no skills available)") return "";
     const rendered = sectionSkills({
-      skillsDir: resolvedDir,
-      skillDescriptions: descriptions,
+      skillsDir: loaded.skillsDir,
+      skillDescriptions: loaded.descriptions,
       toolDefinitions: options.toolRegistry ?? undefined,
     });
     return rendered ?? "";

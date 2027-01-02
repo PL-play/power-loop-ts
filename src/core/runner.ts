@@ -1,4 +1,4 @@
-import { AsyncLocalStorage } from "node:async_hooks";
+import { createContextStore } from "#platform";
 import { AgentEventBus } from "./events.js";
 import { AgentHooks } from "./hooks.js";
 
@@ -9,7 +9,7 @@ export interface RunnerContext {
   readonly role: string;
 }
 
-const runnerStorage = new AsyncLocalStorage<RunnerContext>();
+const runnerStorage = createContextStore<RunnerContext>();
 
 export const DEFAULT_EVENT_BUS = new AgentEventBus();
 export const DEFAULT_HOOKS = new AgentHooks();

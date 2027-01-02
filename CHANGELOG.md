@@ -5,6 +5,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.4.0] - 2027-01-02
+
+### Added
+- **Browser-native `@power-loop/sdk/browser` & `"browser"` export condition**:
+  - Added browser-safe entry point (`src/browser.ts` -> `dist/browser.js`) and `"imports": { "#platform": ... }` platform abstraction (`src/platform/node.ts` / `src/platform/browser.ts`) with pure-TypeScript FIPS 180-4 SHA-256, Web Crypto `randomUUID`/`getRandomValues`, async-safe `ContextStore`, and zero Node.js built-in imports.
+  - Exposes `AgentPipeline`, `AgentRunner`, `ToolRegistry`, `OpenAICompatibleChatClient`, `AnthropicChatClient`, `EchoLLMService`, `AgentEventBus`, `AgentHooks`, `MemoryRecallHook`, `DefaultCompactor`, `StopPolicy`, `PricingSpec`, `parseSseStream`, and `canonicalJson` for direct client-side LLM calls from browser and mobile WebView apps (including LiveApp Shell).
+  - `AnthropicChatClient` automatically sends `"anthropic-dangerous-direct-browser-access": "true"` when running in a browser environment (overridable via `extraHeaders`).
+  - Replaced runtime `node:module` `createRequire` in `src/version.ts` with a static `VERSION` constant verified against `package.json` in unit tests.
+
 ## [2.3.0] - 2027-01-02
 
 ### Added

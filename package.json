@@ -1,6 +1,6 @@
 {
   "name": "@power-loop/sdk",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Embeddable, SQL-backed durable execution kernel for AI agents — 6 tables (SQLite / PostgreSQL 16 / MySQL 8.4), owner_epoch lease fencing, YAML 1.2 workflows, and live TypeScript <-> Python interop.",
   "license": "MIT",
   "author": "zhangran",
@@ -34,14 +34,33 @@
     "node": ">=22.13.0"
   },
   "main": "./dist/index.js",
+  "browser": "./dist/browser.js",
   "types": "./dist/index.d.ts",
   "bin": {
     "power-loop": "./dist/cli.js"
   },
+  "imports": {
+    "#platform": {
+      "browser": {
+        "types": "./dist/platform/browser.d.ts",
+        "default": "./dist/platform/browser.js"
+      },
+      "types": "./dist/platform/node.d.ts",
+      "default": "./dist/platform/node.js"
+    }
+  },
   "exports": {
     ".": {
+      "browser": {
+        "types": "./dist/browser.d.ts",
+        "import": "./dist/browser.js"
+      },
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "import": "./dist/browser.js"
     }
   },
   "files": [
