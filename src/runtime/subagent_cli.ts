@@ -26,17 +26,76 @@ export const AGENT_CTL_SPEC: CliAppSpec = {
       summary: "Spawn and run a subagent (sync by default; pass --bg for background).",
       usage: "run [--role <role>] [--name <name>] [--read-only] [--bg] [--timeout <sec>] [flags...] <task>",
       flags: [
-        { name: "--role", aliases: ["--def"], type: "string", valueHint: "role", description: "Pre-defined specialist role." },
-        { name: "--name", type: "string", valueHint: "name", description: "Readable unique name for this child." },
-        { name: "--read-only", aliases: ["--ro"], type: "boolean", description: "Enforce strict read-only mode." },
-        { name: "--bg", aliases: ["--background"], type: "boolean", description: "Run asynchronously in background." },
-        { name: "--timeout", aliases: ["--timeout-s"], type: "number", valueHint: "sec", description: "Sync wait timeout in seconds (10..600, default 180)." },
-        { name: "--effort", type: "string", valueHint: "level", description: "Reasoning effort (none|minimal|low|medium|high|xhigh)." },
-        { name: "--task-file", type: "string", valueHint: "path", description: "Read task prompt from workspace/read-only file (<= 64 KiB)." },
-        { name: "--tools", type: "string", multi: true, valueHint: "t1,t2", description: "Tool allowlist (comma-separated or repeated)." },
-        { name: "--skills", type: "string", multi: true, valueHint: "s1,s2", description: "Skill allowlist (comma-separated or repeated)." },
-        { name: "--system-prompt", type: "string", valueHint: "text", description: "Custom system prompt for ad-hoc subagent." },
-        { name: "--max-rounds", type: "number", valueHint: "n", description: "Max LLM rounds for the subagent." },
+        {
+          name: "--role",
+          aliases: ["--def"],
+          type: "string",
+          valueHint: "role",
+          description: "Pre-defined specialist role.",
+        },
+        {
+          name: "--name",
+          type: "string",
+          valueHint: "name",
+          description: "Readable unique name for this child.",
+        },
+        {
+          name: "--read-only",
+          aliases: ["--ro"],
+          type: "boolean",
+          description: "Enforce strict read-only mode.",
+        },
+        {
+          name: "--bg",
+          aliases: ["--background"],
+          type: "boolean",
+          description: "Run asynchronously in background.",
+        },
+        {
+          name: "--timeout",
+          aliases: ["--timeout-s"],
+          type: "number",
+          valueHint: "sec",
+          description: "Sync wait timeout in seconds (10..600, default 180).",
+        },
+        {
+          name: "--effort",
+          type: "string",
+          valueHint: "level",
+          description: "Reasoning effort (none|minimal|low|medium|high|xhigh).",
+        },
+        {
+          name: "--task-file",
+          type: "string",
+          valueHint: "path",
+          description: "Read task prompt from workspace/read-only file (<= 64 KiB).",
+        },
+        {
+          name: "--tools",
+          type: "string",
+          multi: true,
+          valueHint: "t1,t2",
+          description: "Tool allowlist (comma-separated or repeated).",
+        },
+        {
+          name: "--skills",
+          type: "string",
+          multi: true,
+          valueHint: "s1,s2",
+          description: "Skill allowlist (comma-separated or repeated).",
+        },
+        {
+          name: "--system-prompt",
+          type: "string",
+          valueHint: "text",
+          description: "Custom system prompt for ad-hoc subagent.",
+        },
+        {
+          name: "--max-rounds",
+          type: "number",
+          valueHint: "n",
+          description: "Max LLM rounds for the subagent.",
+        },
         { name: "--model", type: "string", valueHint: "model", description: "Model override." },
       ],
       notes: [
@@ -53,9 +112,24 @@ export const AGENT_CTL_SPEC: CliAppSpec = {
       summary: "Send a follow-up/steering message to a child subagent or 'parent'.",
       usage: "send [--steer] [--bg] [--timeout <sec>] <target|parent> <message>",
       flags: [
-        { name: "--steer", type: "boolean", description: "Deliver as urgent steering message to a running child." },
-        { name: "--bg", aliases: ["--background"], type: "boolean", description: "Send without waiting synchronously for reply." },
-        { name: "--timeout", aliases: ["--timeout-s"], type: "number", valueHint: "sec", description: "Sync wait timeout in seconds (10..600)." },
+        {
+          name: "--steer",
+          type: "boolean",
+          description: "Deliver as urgent steering message to a running child.",
+        },
+        {
+          name: "--bg",
+          aliases: ["--background"],
+          type: "boolean",
+          description: "Send without waiting synchronously for reply.",
+        },
+        {
+          name: "--timeout",
+          aliases: ["--timeout-s"],
+          type: "number",
+          valueHint: "sec",
+          description: "Sync wait timeout in seconds (10..600).",
+        },
       ],
       notes: ["Long message bodies may be passed via the separate 'input' parameter."],
       examples: ['send worker1 "Also cover edge case X"', 'send --steer worker1 "Stop and switch to plan B"'],
@@ -77,7 +151,12 @@ export const AGENT_CTL_SPEC: CliAppSpec = {
       usage: "logs [--tail <n>] <target>",
       aliases: ["status"],
       flags: [
-        { name: "--tail", type: "number", valueHint: "n", description: "Number of recent messages to display (default 10)." },
+        {
+          name: "--tail",
+          type: "number",
+          valueHint: "n",
+          description: "Number of recent messages to display (default 10).",
+        },
       ],
       examples: ["logs worker1", "logs --tail 20 worker1"],
     },
@@ -86,8 +165,18 @@ export const AGENT_CTL_SPEC: CliAppSpec = {
       summary: "Wait for one, multiple, or all background subagents to settle.",
       usage: "wait [--any] [--timeout <sec>] <target...|all>",
       flags: [
-        { name: "--any", type: "boolean", description: "Return as soon as any target settles (returns also_completed for concurrent races)." },
-        { name: "--timeout", aliases: ["--timeout-s"], type: "number", valueHint: "sec", description: "Wait timeout in seconds (10..600)." },
+        {
+          name: "--any",
+          type: "boolean",
+          description: "Return as soon as any target settles (returns also_completed for concurrent races).",
+        },
+        {
+          name: "--timeout",
+          aliases: ["--timeout-s"],
+          type: "number",
+          valueHint: "sec",
+          description: "Wait timeout in seconds (10..600).",
+        },
       ],
       examples: ["wait all", "wait --any worker1 worker2"],
     },
@@ -112,7 +201,12 @@ export const LEAF_AGENT_CTL_SPEC: CliAppSpec = {
       usage: "send [--steer] [--bg] parent <message>",
       flags: [
         { name: "--steer", type: "boolean", description: "Deliver as urgent message to parent." },
-        { name: "--bg", aliases: ["--background"], type: "boolean", description: "Send asynchronously (default for parent)." },
+        {
+          name: "--bg",
+          aliases: ["--background"],
+          type: "boolean",
+          description: "Send asynchronously (default for parent).",
+        },
       ],
       notes: [
         "Only 'send parent' is permitted at maximum agent depth.",
@@ -211,12 +305,26 @@ export async function executeSubagentCli(
   // In leafOnly mode, explicitly reject forbidden non-send subcommands with a clear depth-limit error
   if (leafOnly) {
     const cleaned = [...argv];
-    if (cleaned.length > 0 && (cleaned[0]!.toLowerCase() === "agent_ctl" || cleaned[0]!.toLowerCase() === "subagent")) {
+    if (
+      cleaned.length > 0 &&
+      (cleaned[0]!.toLowerCase() === "agent_ctl" || cleaned[0]!.toLowerCase() === "subagent")
+    ) {
       cleaned.shift();
     }
     const head = cleaned[0]?.toLowerCase() ?? "";
     if (head && head !== "send" && head !== "--help" && head !== "-h" && head !== "help") {
-      const knownNonLeaf = new Set(["roles", "run", "ps", "list", "logs", "status", "wait", "kill", "cancel", "close"]);
+      const knownNonLeaf = new Set([
+        "roles",
+        "run",
+        "ps",
+        "list",
+        "logs",
+        "status",
+        "wait",
+        "kill",
+        "cancel",
+        "close",
+      ]);
       if (knownNonLeaf.has(head)) {
         throw new RuntimeRequestError(
           "forbidden",
@@ -275,7 +383,10 @@ export async function executeSubagentCli(
     case "send": {
       const to = parsed.positionals[0]?.trim() ?? "";
       if (!to) {
-        throw new VirtualCliError("missing_target", "agent_ctl send requires <target|parent> <message>. Run 'send --help'.");
+        throw new VirtualCliError(
+          "missing_target",
+          "agent_ctl send requires <target|parent> <message>. Run 'send --help'.",
+        );
       }
       if (leafOnly && to.toLowerCase() !== "parent") {
         throw new RuntimeRequestError(
@@ -286,7 +397,10 @@ export async function executeSubagentCli(
       const posMsg = parsed.positionals.slice(1).join(" ").trim();
       const msg = [posMsg, extraInput.trim()].filter(Boolean).join("\n\n");
       if (!msg) {
-        throw new VirtualCliError("missing_message", "agent_ctl send requires a non-empty message (positional or 'input').");
+        throw new VirtualCliError(
+          "missing_message",
+          "agent_ctl send requires a non-empty message (positional or 'input').",
+        );
       }
       const res = await manager.send({
         to,
@@ -333,7 +447,10 @@ export async function executeSubagentCli(
     case "kill": {
       const target = parsed.positionals[0]?.trim() ?? "";
       if (!target) {
-        throw new VirtualCliError("missing_target", "agent_ctl kill requires <target|all>. Run 'kill --help'.");
+        throw new VirtualCliError(
+          "missing_target",
+          "agent_ctl kill requires <target|all>. Run 'kill --help'.",
+        );
       }
       return attachHints(await manager.kill({ target }));
     }
@@ -355,7 +472,10 @@ export function wrapLeafAgentCliHandler(inner: ToolHandler): ToolHandler {
     const command = typeof args.command === "string" ? args.command : "";
     const tokens = tokenizeVirtualCli(command, { toolName: "agent_ctl" });
     const cleaned = [...tokens];
-    if (cleaned.length > 0 && (cleaned[0]!.toLowerCase() === "agent_ctl" || cleaned[0]!.toLowerCase() === "subagent")) {
+    if (
+      cleaned.length > 0 &&
+      (cleaned[0]!.toLowerCase() === "agent_ctl" || cleaned[0]!.toLowerCase() === "subagent")
+    ) {
       cleaned.shift();
     }
     const head = cleaned[0]?.toLowerCase() ?? "";

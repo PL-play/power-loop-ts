@@ -1,8 +1,8 @@
 import { coerceCapabilities, ModelCapabilities } from "./capabilities.js";
 import {
   type AttachmentReader,
-  renderMessageContentAsync,
   type RenderMessageContentOptions,
+  renderMessageContentAsync,
 } from "./multimodal.js";
 import { HttpStatusError } from "./openai_compatible.js";
 import { createIdleTimeout, type IdleTimeoutHandle, parseSseStream } from "./sse.js";
@@ -120,12 +120,7 @@ function normalizeMessagesUrl(baseUrl: string): string {
   return `${clean}/v1/messages`;
 }
 
-const ANTHROPIC_NATIVE_IMAGE_MIMES = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/gif",
-  "image/webp",
-]);
+const ANTHROPIC_NATIVE_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
 
 function normalizeAnthropicImageMime(raw: string): string | null {
   const clean = raw.trim().toLowerCase().split(";")[0]?.trim() ?? "";

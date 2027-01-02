@@ -702,7 +702,12 @@ export async function runCli(
   const rawMessages = String(parsed.values.messages ?? "10").trim();
   const limit = /^\d+$/.test(rawLimit) ? Number.parseInt(rawLimit, 10) : Number.NaN;
   const messagesLimit = /^\d+$/.test(rawMessages) ? Number.parseInt(rawMessages, 10) : Number.NaN;
-  if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(messagesLimit) || messagesLimit < 0) {
+  if (
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    !Number.isSafeInteger(messagesLimit) ||
+    messagesLimit < 0
+  ) {
     stderr("error: --limit must be >= 1 and --messages must be >= 0");
     return 2;
   }

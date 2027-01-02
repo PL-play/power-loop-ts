@@ -827,7 +827,9 @@ export class SessionStore {
           ? " AND lifecycle<>'closed'"
           : "";
     const orderSql =
-      options.order === "desc" ? "ORDER BY created_at DESC, session_id DESC" : "ORDER BY created_at ASC, session_id ASC";
+      options.order === "desc"
+        ? "ORDER BY created_at DESC, session_id DESC"
+        : "ORDER BY created_at ASC, session_id ASC";
     return reader.fetchall(
       `SELECT session_id,parent_session_id,root_session_id,depth,session_kind,lifecycle,` +
         "execution_state,send_index,pending_count,wake_pending_count,cancel_propagation," +

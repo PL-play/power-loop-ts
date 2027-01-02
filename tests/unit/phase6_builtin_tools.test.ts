@@ -173,11 +173,16 @@ describe("Phase 6 Built-in Tools: RuntimeEnv, Filesystem, Persistent Bash, Comma
 
       // Invalid JSON post-edit warning
       await runWrite({ path: "cfg.json", content: '{"a": 1}\n' });
-      const badJson = String(await runEdit({ path: "cfg.json", old_text: '{"a": 1}', new_text: '{"a": 1,}' }));
+      const badJson = String(
+        await runEdit({ path: "cfg.json", old_text: '{"a": 1}', new_text: '{"a": 1,}' }),
+      );
       expect(badJson).toContain("WARNING: cfg.json is NOT valid JSON");
 
       // apply_patch multi-hunk + atomic refusal on bad hunk
-      await runWrite({ path: "code.ts", content: "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n" });
+      await runWrite({
+        path: "code.ts",
+        content: "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n",
+      });
       const badPatch = String(
         await runApplyPatch({
           path: "code.ts",

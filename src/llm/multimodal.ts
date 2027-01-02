@@ -121,13 +121,7 @@ export function extractTextFromContent(content: unknown): string {
 
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
-const NATIVE_IMAGE_MIME_TYPES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/jpg",
-  "image/webp",
-  "image/gif",
-]);
+const NATIVE_IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
 
 function normalizeImageMime(mimeType: string): string {
   const clean = mimeType.trim().toLowerCase().split(";")[0]?.trim() ?? "";

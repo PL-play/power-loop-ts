@@ -35,10 +35,7 @@ export function assertTestDsn(dsn: string): void {
   }
 }
 
-export async function connectDatabase(
-  dsn: string,
-  options?: { readOnly?: boolean },
-): Promise<Database> {
+export async function connectDatabase(dsn: string, options?: { readOnly?: boolean }): Promise<Database> {
   const { scheme, normalized } = splitDsnScheme(dsn);
   if (scheme === "postgresql" || scheme === "postgres") {
     return PostgresDatabase.connect(normalized);

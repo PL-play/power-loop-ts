@@ -40,11 +40,13 @@ export function createSubagentTools(
     },
     role: {
       type: "string",
-      description: "Pre-defined specialist role name (list available roles via manage_agents action='roles').",
+      description:
+        "Pre-defined specialist role name (list available roles via manage_agents action='roles').",
     },
     name: {
       type: "string",
-      description: "Optional readable name for addressing this subagent (must be unique among open children).",
+      description:
+        "Optional readable name for addressing this subagent (must be unique among open children).",
     },
     read_only: {
       type: "boolean",
@@ -52,7 +54,8 @@ export function createSubagentTools(
     },
     background: {
       type: "boolean",
-      description: "Run asynchronously in the background and return immediately (default: false, waits synchronously).",
+      description:
+        "Run asynchronously in the background and return immediately (default: false, waits synchronously).",
     },
     effort: {
       type: "string",
@@ -61,7 +64,8 @@ export function createSubagentTools(
     },
     timeout_s: {
       type: "number",
-      description: "Synchronous wait timeout in seconds (10..600, default 180). On timeout, demotes smoothly to background.",
+      description:
+        "Synchronous wait timeout in seconds (10..600, default 180). On timeout, demotes smoothly to background.",
     },
     ...(allowCustomAdHoc
       ? {
@@ -209,7 +213,8 @@ export function createSubagentTools(
         mode: {
           type: "string",
           enum: ["all", "any"],
-          description: "Wait mode for action='wait' ('all' waits for every target; 'any' returns on first settlement).",
+          description:
+            "Wait mode for action='wait' ('all' waits for every target; 'any' returns on first settlement).",
         },
       },
       required: ["action"],

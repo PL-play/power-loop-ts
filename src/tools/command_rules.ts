@@ -277,7 +277,11 @@ export function dangerousCommandReason(
   const compactCandidates = [normalizedLines];
   const sepTokens = tokenizeForDeny(unwrapped, true);
   if (sepTokens.length > 0) {
-    const dequoted = sepTokens.join(" ").trim().toLowerCase().replace(/[ \t]+/g, " ");
+    const dequoted = sepTokens
+      .join(" ")
+      .trim()
+      .toLowerCase()
+      .replace(/[ \t]+/g, " ");
     if (dequoted !== compactCandidates[0]) compactCandidates.push(dequoted);
   }
   for (const dp of r.denyPatterns) {

@@ -177,10 +177,7 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
       "name",
     ]);
     const rawExtraCfg =
-      allowConfigOverride &&
-      args.config &&
-      typeof args.config === "object" &&
-      !Array.isArray(args.config)
+      allowConfigOverride && args.config && typeof args.config === "object" && !Array.isArray(args.config)
         ? (args.config as Record<string, unknown>)
         : {};
     const extraCfg: Record<string, unknown> = {};
@@ -344,7 +341,9 @@ export function createSpawnAgentTool(options: SpawnAgentToolOptions): {
         max_rounds: merged.max_rounds,
         ...(merged.model ? { model: merged.model } : {}),
         ...(merged.reason !== null ? { reason: merged.reason } : {}),
-        ...(merged.output_schema && typeof merged.output_schema === "object" && !Array.isArray(merged.output_schema)
+        ...(merged.output_schema &&
+        typeof merged.output_schema === "object" &&
+        !Array.isArray(merged.output_schema)
           ? { output_schema: merged.output_schema }
           : {}),
         agent_depth: parentAgentDepth + 1,

@@ -1,6 +1,6 @@
 {
   "name": "@power-loop/sdk",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "description": "Embeddable, SQL-backed durable execution kernel for AI agents — 6 tables (SQLite / PostgreSQL 16 / MySQL 8.4), owner_epoch lease fencing, YAML 1.2 workflows, and live TypeScript <-> Python interop.",
   "license": "MIT",
   "author": "zhangran",

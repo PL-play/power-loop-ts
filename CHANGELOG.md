@@ -5,7 +5,20 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.3.0] - 2027-01-02
+
 ### Added
+- **Unified Subagent Engine (`SubagentManager`) & Dual Surfaces (`2+1` JSON / `agent_ctl` Virtual CLI)** (synced with `power-loop-spec` Spec 08 and Python `power-loop@14.19.0`):
+  - Protocol-agnostic `SubagentManager` implementing 7 lifecycle primitives (`roles`, `run`, `send`, `ps`, `logs`, `wait`, `kill`), unified distributed routing, zero-DDL `sync_wait` suppression with atomic `promoteSyncWaitToAsync` timeout fallback, ref-counted execution-slot suspension, strict monotonic read-only inheritance, 3-state `allowedDefinitions`, per-parent spawn mutex, post-commit LRU cleanup, and SQL-level `lifecycle='open'` filtering.
+  - Compact `2+1` JSON tools (`spawn_agent`, `message_agent`, `manage_agents`) and in-process virtual CLI `agent_ctl({ command, input? })` on shared `cli_kit` (zero shell execution, built-in `--help` & typo hints, depth-trimmed `LEAF_AGENT_CTL_DEFINITION`).
+  - Four subagent lifecycle hook points (`SUBAGENT_BEFORE_SPAWN`, `SUBAGENT_SPAWNED`, `SUBAGENT_SETTLED`, `SUBAGENT_SIGNALED`), with legacy `createSpawnAgentTool` preserved for backward compatibility.
+- **Unified Workflow Engine (`WorkflowManager`) & Dual Surfaces (`2+1` JSON / `workflow_ctl` Virtual CLI)** (synced with `power-loop-spec` Spec 09 and Python `power-loop@14.19.0`):
+  - Protocol-agnostic `WorkflowManager` implementing 9 primitives (`templates`, `syntax`, `check`, `run`, `send`, `ps`, `logs`, `wait`, `kill`), template allowlisting, workspace/inline YAML execution, strict fail-closed ceilings (`toolExclude`, `allowedSkills`, `stopAtRemainingPct`, depth limits), and single-transaction `resumeRun` with structured `resumeMeta`.
+  - Compact `2+1` JSON tools (`run_workflow`, `message_workflow`, `manage_workflows`) and in-process virtual CLI `workflow_ctl({ command, input? })` supporting multi-line YAML via `input` and explicit `--bg=false`.
+  - Zero-DDL `workflow_driver` / `workflow_result` `sync_wait` suppression, continuation-chain-aware `attachSyncWait`, single-source `RuntimeWorker.onWorkflowDriverSettled` terminal callback, atomic `killWholeDriver` journal closure, and four workflow lifecycle hook points (`WORKFLOW_BEFORE_RUN`, `WORKFLOW_STARTED`, `WORKFLOW_SETTLED`, `WORKFLOW_SIGNALED`), with legacy `registerWorkflowTool(s)` preserved unchanged.
+- **Pluggable `FileBackend`, Async Multimodal Attachments & `onBeforeFinal` Hook** (Spec 07):
+  - Multi-root `FileBackend` abstraction (default `LocalFileBackend`) wired across built-in filesystem/search tools and skills loader for stateless/remote-sandbox deployments.
+  - Async `AttachmentReader` / `renderMessageContentAsync` multimodal loading and `ExecutionEnvironment.onBeforeFinal` hook invoked prior to lease release.
 - Read-only operational CLI `power-loop inspect` (`bin/power-loop`) for inspecting SQLite / PostgreSQL 16 / MySQL 8.4 session trees, leases, timers, pending inbox items, and per-session details (`--json`, strictly `schema: "verify"`).
 - Real PostgreSQL 16 & MySQL 8.4 CI job (`db-conformance`) in GitHub Actions with live TS ↔ Python interop.
 - Tag-triggered release workflow (`.github/workflows/release.yml`) with npm OIDC Trusted Publishing / provenance, clean tarball SDK+CLI smoke tests, SHA256 checksums, and automated GitHub Releases (see `RELEASING.md`).
@@ -13,7 +26,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 - Read `VERSION` directly from `package.json` as single source of truth to prevent version constant drift.
-- Repository hygiene cleanup: removed internal design numbering from public tool descriptions, docs, and changelog.
+- Repository hygiene cleanup: neutralized built-in tool descriptions, removed internal design numbering from public tool descriptions, docs, and changelog, and synced `spec` submodule (Specs 07–09).
+
+### Fixed
+- Comprehensive runtime security, storage, cancellation/recovery, pipeline, cross-language parity, and Biome lint hardening across SQLite, PostgreSQL 16, and MySQL 8.4.
 
 ## [2.2.0] - 2026-12-29
 

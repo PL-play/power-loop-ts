@@ -404,10 +404,7 @@ export class SubagentManager {
         cur = path.join(cur, seg);
         try {
           if (fs.lstatSync(cur).isSymbolicLink()) {
-            throw new RuntimeRequestError(
-              "forbidden",
-              `task_file cannot be a symbolic link: ${rawPath}`,
-            );
+            throw new RuntimeRequestError("forbidden", `task_file cannot be a symbolic link: ${rawPath}`);
           }
         } catch (err) {
           if (err instanceof RuntimeRequestError) throw err;
@@ -463,7 +460,10 @@ export class SubagentManager {
       );
     }
     if (bytes.includes(0)) {
-      throw new RuntimeRequestError("invalid_options", `task_file appears to be binary (contains NUL byte): ${rawPath}`);
+      throw new RuntimeRequestError(
+        "invalid_options",
+        `task_file appears to be binary (contains NUL byte): ${rawPath}`,
+      );
     }
     const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
     if (!text.trim()) {
@@ -591,10 +591,7 @@ export class SubagentManager {
     throw new RuntimeRequestError("not_found", `subagent '${target}' not found in subtree`);
   }
 
-  private async collectSubtreeRows(
-    rootRow: Row,
-    options: { pureAgentOnly?: boolean } = {},
-  ): Promise<Row[]> {
+  private async collectSubtreeRows(rootRow: Row, options: { pureAgentOnly?: boolean } = {}): Promise<Row[]> {
     const pureAgentOnly = options.pureAgentOnly !== false;
     const { store } = this.requireContext();
     const startSid = String(rootRow.session_id);
@@ -636,9 +633,9 @@ export class SubagentManager {
     if (this.maxOpenChildren === null || this.maxOpenChildren < 1) return;
     try {
       const { store } = this.requireContext();
-      const openChildren = (
-        await store.listChildren(parentSid, { limit: 200, lifecycle: "open" })
-      ).filter(isPureAgentRow);
+      const openChildren = (await store.listChildren(parentSid, { limit: 200, lifecycle: "open" })).filter(
+        isPureAgentRow,
+      );
       if (openChildren.length <= this.maxOpenChildren) return;
 
       const touched = this.getTouchedSet(parentSid, sendIndex);
@@ -689,7 +686,6 @@ export class SubagentManager {
         } catch (err) {
           // Best-effort: tolerate SessionBusy or concurrent close and move to next candidate
           if (err instanceof SessionBusy || err instanceof RuntimeRequestError) {
-            continue;
           }
         }
       }
@@ -730,7 +726,7 @@ export class SubagentManager {
           ? [...toolCtx.effectiveTools]
           : null;
       let ceilingTools = this.adHocCeiling?.tools ? [...this.adHocCeiling.tools] : parentTools;
-      if (Boolean(parentCfg.read_only) && this.readOnlyPolicy) {
+      if (parentCfg.read_only && this.readOnlyPolicy) {
         if (ceilingTools !== null) {
           ceilingTools = ceilingTools.filter((t) => !this.readOnlyPolicy!.deniedTools.has(t));
         } else if (this.readOnlyPolicy.defaultTools.size > 0) {
@@ -782,10 +778,7 @@ export class SubagentManager {
     const rawTask = typeof req.task === "string" ? req.task : "";
     const rawTaskFile = typeof req.taskFile === "string" ? req.taskFile.trim() : "";
     if (rawTask.trim() && rawTaskFile) {
-      throw new RuntimeRequestError(
-        "invalid_options",
-        "specify either 'task' or 'task_file', not both",
-      );
+      throw new RuntimeRequestError("invalid_options", "specify either 'task' or 'task_file', not both");
     }
     let taskText = rawTask;
     if (rawTaskFile) {
@@ -878,9 +871,7 @@ export class SubagentManager {
       let nextTools = params.tools ? params.tools.map((t) => String(t).trim()).filter(Boolean) : null;
       if (roPolicy) {
         if (params.explicitCallerTools && params.explicitCallerTools.length > 0) {
-          const normalizedExplicit = params.explicitCallerTools
-            .map((t) => String(t).trim())
-            .filter(Boolean);
+          const normalizedExplicit = params.explicitCallerTools.map((t) => String(t).trim()).filter(Boolean);
           const denied = normalizedExplicit.filter((t) => roPolicy.deniedTools.has(t)).sort();
           if (denied.length > 0) {
             throw new RuntimeRequestError(
@@ -1115,9 +1106,7 @@ export class SubagentManager {
       }
       const ceiling = this.adHocCeiling;
       const toolCeiling =
-        ceiling?.tools !== undefined && ceiling.tools !== null
-          ? new Set(ceiling.tools)
-          : parentAllowedTools;
+        ceiling?.tools !== undefined && ceiling.tools !== null ? new Set(ceiling.tools) : parentAllowedTools;
       const skillCeiling =
         ceiling?.skills !== undefined && ceiling.skills !== null
           ? new Set(normalizeSkills(ceiling.skills))
@@ -1175,7 +1164,7 @@ export class SubagentManager {
           ? ceiling?.maxRounds
             ? Math.min(req.maxRounds, ceiling.maxRounds)
             : req.maxRounds
-          : ceiling?.maxRounds ?? undefined;
+          : (ceiling?.maxRounds ?? undefined);
       const effModel =
         typeof req.model === "string" && req.model.trim()
           ? req.model.trim()
@@ -1294,9 +1283,9 @@ export class SubagentManager {
     // Critical section: per-parent mutex wraps ONLY duplicate-name check + createChild (NEVER client.wait!)
     const created = await this.withParentSpawnLock(parentSid, async () => {
       if (requestedName) {
-        const openSiblings = (
-          await store.listChildren(parentSid, { limit: 200, lifecycle: "open" })
-        ).filter(isPureAgentRow);
+        const openSiblings = (await store.listChildren(parentSid, { limit: 200, lifecycle: "open" })).filter(
+          isPureAgentRow,
+        );
         const dup = openSiblings.find(
           (r) => String(r.session_id) !== expectedChildSid && extractNameFromRow(r) === requestedName,
         );
@@ -1572,7 +1561,9 @@ export class SubagentManager {
       // return anti-deadlock guidance instead of queueing a message that parent cannot read until we finish!
       const freshChildRow = await store.getSession(callerSid);
       const childRoute =
-        freshChildRow && typeof freshChildRow.result_route_json === "string" && freshChildRow.result_route_json
+        freshChildRow &&
+        typeof freshChildRow.result_route_json === "string" &&
+        freshChildRow.result_route_json
           ? (JSON.parse(freshChildRow.result_route_json) as Record<string, unknown>)
           : null;
       const rawSw = childRoute?.sync_wait;
@@ -1649,11 +1640,7 @@ export class SubagentManager {
         toolCtx.toolCallId ?? "",
         callerParentSid,
       ]).slice(0, 24)}`;
-      const hostActor = createTrustedActor(
-        String(callerRow.tenant_id),
-        String(callerRow.principal_id),
-        null,
-      );
+      const hostActor = createTrustedActor(String(callerRow.tenant_id), String(callerRow.principal_id), null);
       const parentTarget = createTargetRef(store.storeId, callerParentSid);
       const envelope = `[SYSTEM · AGENT_MESSAGE · from=${callerSid}]\n${msg}`;
       const now = nowSql(store.db.dialect);
@@ -1769,11 +1756,7 @@ export class SubagentManager {
     const targetRole = extractRoleFromRow(targetRow);
     const targetRef = createTargetRef(store.storeId, targetSid);
     const parentTarget = createTargetRef(store.storeId, callerSid);
-    const actor = createTrustedActor(
-      String(callerRow.tenant_id),
-      String(callerRow.principal_id),
-      callerSid,
-    );
+    const actor = createTrustedActor(String(callerRow.tenant_id), String(callerRow.principal_id), callerSid);
 
     const background = req.background === true;
     const mode: "sync" | "bg" = background ? "bg" : "sync";
@@ -2038,17 +2021,16 @@ export class SubagentManager {
     const mode: "all" | "any" = req.mode === "any" ? "any" : "all";
     const timeoutS = clampTimeoutS(req.timeoutS, this.defaultSyncTimeoutS);
     const parentTarget = createTargetRef(store.storeId, parentSid);
-    const actor = createTrustedActor(
-      String(parentRow.tenant_id),
-      String(parentRow.principal_id),
-      parentSid,
-    );
+    const actor = createTrustedActor(String(parentRow.tenant_id), String(parentRow.principal_id), parentSid);
     const parentOwnerEpoch = toolCtx.ownerEpoch ?? asInt(parentRow.owner_epoch);
     const parentCancelSeq = toolCtx.cancelSeq ?? asInt(parentRow.cancel_seq);
 
     // Resolve target list ("all", comma-separated string, or array)
     const rawList = Array.isArray(req.targets)
-      ? req.targets.flatMap((t) => String(t).split(",")).map((s) => s.trim()).filter(Boolean)
+      ? req.targets
+          .flatMap((t) => String(t).split(","))
+          .map((s) => s.trim())
+          .filter(Boolean)
       : String(req.targets ?? "")
           .split(",")
           .map((s) => s.trim())
@@ -2559,17 +2541,13 @@ export class SubagentManager {
     const rawTarget = String(req.target ?? "").trim();
     if (!rawTarget) throw new RuntimeRequestError("invalid_options", "kill requires target or 'all'");
 
-    const actor = createTrustedActor(
-      String(parentRow.tenant_id),
-      String(parentRow.principal_id),
-      parentSid,
-    );
+    const actor = createTrustedActor(String(parentRow.tenant_id), String(parentRow.principal_id), parentSid);
 
     let targets: Row[];
     if (rawTarget.toLowerCase() === "all") {
-      targets = (
-        await store.listChildren(parentSid, { limit: 200, lifecycle: "not_closed" })
-      ).filter(isPureAgentRow);
+      targets = (await store.listChildren(parentSid, { limit: 200, lifecycle: "not_closed" })).filter(
+        isPureAgentRow,
+      );
     } else {
       targets = [await this.resolveDirectChild(parentSid, rawTarget, { allowClosed: true })];
     }
@@ -2582,9 +2560,7 @@ export class SubagentManager {
 
       // 1. Collect full subtree (including non-agent linked background/workflow descendants) BEFORE cancelling.
       const descendants = await this.collectSubtreeRows(rootTargetRow, { pureAgentOnly: false });
-      const bottomUp = [...descendants, rootTargetRow].sort(
-        (a, b) => asInt(b.depth) - asInt(a.depth),
-      );
+      const bottomUp = [...descendants, rootTargetRow].sort((a, b) => asInt(b.depth) - asInt(a.depth));
 
       // 2. Cascade cancel entire subtree (linked + independent)
       await this.runtime.client.cancel(targetRef, {

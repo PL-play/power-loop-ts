@@ -16,24 +16,24 @@ import {
   ensureTaskSchema,
   type FileBackend,
   type FileStat,
-  lexicalResolveTarget,
   LLMProviderConfig,
   LLMRequest,
   LLMResponse,
   type LLMService,
   type LLMStreamChunk,
   LocalFileBackend,
+  lexicalResolveTarget,
   ModelCapabilities,
   OpenAICompatibleChatClient,
   prepareAttachmentAsync,
   prepareWorkflow,
-  recall,
-  registerSkillTools,
   RegistryRuntimeFactory,
-  renderMessageContentAsync,
   type ResolvedFileTarget,
   Runtime,
   RuntimeEnv,
+  recall,
+  registerSkillTools,
+  renderMessageContentAsync,
   runApplyPatch,
   runEdit,
   runGlob,
@@ -44,11 +44,11 @@ import {
   runWithRuntimeEnv,
   runWithToolRuntimeContext,
   runWrite,
-  safePath,
   SessionLeaseLost,
   SessionStore,
-  sha256Canonical,
   SqliteDatabase,
+  safePath,
+  sha256Canonical,
   ToolRegistry,
   validateRuntimeDescriptor,
 } from "../../src/index.js";
@@ -141,7 +141,11 @@ class MemoryFileBackend implements FileBackend {
     });
   }
 
-  async appendBytes(target: ResolvedFileTarget, data: Uint8Array, opts?: { mkdirp?: boolean }): Promise<void> {
+  async appendBytes(
+    target: ResolvedFileTarget,
+    data: Uint8Array,
+    opts?: { mkdirp?: boolean },
+  ): Promise<void> {
     const existing = this.files.get(this.key(target));
     const merged = existing ? Buffer.concat([existing.data, Buffer.from(data)]) : Buffer.from(data);
     await this.writeBytes(target, merged, { mkdirp: opts?.mkdirp ?? true });
@@ -390,7 +394,11 @@ describe("Wave 1 — Diskless FileBackend, Async Attachments & onBeforeFinal", (
 
       // edit_file with mtimeNs external-change stale notice
       backend.seedFile("workspace", "src/app.ts", "const x = 100;\nconst y = 2;\n");
-      const editRes = await runEdit({ path: "src/app.ts", old_text: "const y = 2;", new_text: "const y = 20;" });
+      const editRes = await runEdit({
+        path: "src/app.ts",
+        old_text: "const y = 2;",
+        new_text: "const y = 20;",
+      });
       expect(editRes).toContain("Edited src/app.ts (exact, 1 replacement)");
       expect(editRes).toContain("被改动过");
 
@@ -494,7 +502,9 @@ describe("Wave 1 — Diskless FileBackend, Async Attachments & onBeforeFinal", (
       expect(Array.isArray(rendered)).toBe(true);
       const parts = rendered as Record<string, unknown>[];
       expect(parts).toHaveLength(2);
-      expect((parts[1]!.image_url as Record<string, string>).url).toBe(`data:image/png;base64,${expectedB64}`);
+      expect((parts[1]!.image_url as Record<string, string>).url).toBe(
+        `data:image/png;base64,${expectedB64}`,
+      );
 
       // Oversized attachment degrades explicitly to image-unreadable placeholder
       const huge = await prepareAttachmentAsync(
@@ -884,7 +894,9 @@ describe("Wave 1 — Diskless FileBackend, Async Attachments & onBeforeFinal", (
       expect(() => localBackend.resolveTarget(path.join(roLocal, "..evil"), localEnv, "write")).toThrow(
         /read-only/i,
       );
-      expect(localBackend.resolveTarget(path.join(wsLocal, "..foo"), localEnv, "write").relPath).toBe("..foo");
+      expect(localBackend.resolveTarget(path.join(wsLocal, "..foo"), localEnv, "write").relPath).toBe(
+        "..foo",
+      );
       // W1-P0-2: skills under homeDir allows read, denies write
       expect(localBackend.resolveTarget("@home/skills/a/SKILL.md", localEnv, "read").rootKind).toBe("skills");
       expect(() => localBackend.resolveTarget("@home/skills/a/SKILL.md", localEnv, "write")).toThrow(

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { parseDocument } from "yaml";
 import { RuntimeRequestError } from "../canonical/errors.js";
 import {
   createInputRef,
@@ -12,7 +13,6 @@ import {
 } from "../canonical/identifiers.js";
 import { canonicalJson, sha256Canonical } from "../canonical/json.js";
 import { getToolRuntimeContext, type ToolDefinition, type ToolRegistry } from "../core/tools.js";
-import { parseDocument } from "yaml";
 import { asInt } from "../store/db.js";
 import { getRuntimeEnv, RuntimeEnvError, safePath } from "../tools/env.js";
 import { isLocalFileBackend } from "../tools/file_backend.js";
@@ -248,9 +248,7 @@ function applyLeafSystemPromptPrefix(node: WorkflowNode, prefix: string): Workfl
       const nextNode: AgentNode = {
         ...node,
         spec: { ...node.spec, system_prompt_prefix: mergedPrefix },
-        ...(node.fallback
-          ? { fallback: applyLeafSystemPromptPrefix(node.fallback, prefix) }
-          : {}),
+        ...(node.fallback ? { fallback: applyLeafSystemPromptPrefix(node.fallback, prefix) } : {}),
       };
       return nextNode;
     }

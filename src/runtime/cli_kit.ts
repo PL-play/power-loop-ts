@@ -122,7 +122,10 @@ export function tokenizeVirtualCli(command: string, options: TokenizeOptions = {
     if (ch === "\\") {
       const next = command[i + 1];
       if (next === undefined) {
-        throw new VirtualCliError("unterminated_escape", `${toolName}: trailing backslash at end of command.`);
+        throw new VirtualCliError(
+          "unterminated_escape",
+          `${toolName}: trailing backslash at end of command.`,
+        );
       }
       buf += next;
       hasToken = true;
@@ -189,11 +192,7 @@ export function levenshtein(a: string, b: string): number {
   return dp[m]![n]!;
 }
 
-export function suggestClosest(
-  raw: string,
-  candidates: Iterable<string>,
-  maxDistance = 2,
-): string | null {
+export function suggestClosest(raw: string, candidates: Iterable<string>, maxDistance = 2): string | null {
   const needle = raw.toLowerCase();
   let best: string | null = null;
   let bestDist = maxDistance + 1;
@@ -400,9 +399,7 @@ export function resolveSubcommand(
 } {
   const tokens = [...rawTokens];
   const hints: string[] = [];
-  const stripSet = new Set(
-    [appSpec.toolName, ...(appSpec.stripPrefixes ?? [])].map((s) => s.toLowerCase()),
-  );
+  const stripSet = new Set([appSpec.toolName, ...(appSpec.stripPrefixes ?? [])].map((s) => s.toLowerCase()));
   if (tokens.length > 0 && stripSet.has(tokens[0]!.toLowerCase())) {
     tokens.shift();
   }
@@ -414,7 +411,12 @@ export function resolveSubcommand(
     if (tokens.length >= 2) {
       const target = findSubcommand(tokens[1]!, appSpec);
       if (target) {
-        return { subcommand: target.spec, rest: [], hints: target.hint ? [target.hint] : [], helpRequested: true };
+        return {
+          subcommand: target.spec,
+          rest: [],
+          hints: target.hint ? [target.hint] : [],
+          helpRequested: true,
+        };
       }
     }
     return { subcommand: null, rest: [], hints, helpRequested: true };

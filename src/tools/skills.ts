@@ -171,7 +171,9 @@ function getSessionAllowedSkills(): Set<string> | null {
     raw = (cfg.child_spec as Record<string, unknown>).skills;
   }
   if (!Array.isArray(raw)) return null;
-  return new Set(raw.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim()));
+  return new Set(
+    raw.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim()),
+  );
 }
 
 async function loadSkillFromRemoteBackend(name: string, explicitSkillsDir?: string | null): Promise<string> {
@@ -268,9 +270,7 @@ export async function loadSkillDescriptionsAsync(
       const { meta } = parseFrontmatter(Buffer.from(bytes).toString("utf8"));
       const desc = typeof meta.description === "string" ? meta.description : "No description";
       lines.push(`- ${name}: ${desc}`);
-    } catch {
-      continue;
-    }
+    } catch {}
   }
   if (lines.length === 0) return { skillsDir, descriptions: "(no skills available)" };
   return { skillsDir, descriptions: `Available skills:\n${lines.join("\n")}` };

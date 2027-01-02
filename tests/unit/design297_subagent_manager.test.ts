@@ -33,8 +33,8 @@ import {
   type SubagentSpawnedCtx,
   ToolRegistry,
   tokenizeVirtualCli,
-  validateRuntimeDescriptor,
   VirtualCliError,
+  validateRuntimeDescriptor,
   WaitTimeout,
 } from "../../src/index.js";
 
@@ -80,7 +80,10 @@ function baseDescriptor(
 }
 
 function makeMockLlm(
-  handler: (req: Parameters<LLMService["complete"]>[0], callIdx: number) => Promise<LLMResponse> | LLMResponse,
+  handler: (
+    req: Parameters<LLMService["complete"]>[0],
+    callIdx: number,
+  ) => Promise<LLMResponse> | LLMResponse,
 ): LLMService {
   let idx = 0;
   return {
@@ -133,7 +136,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
         if (!isChild) {
           if (callIdx === 1) {
             return new LLMResponse({
-              rawText: "", toolCalls: [
+              rawText: "",
+              toolCalls: [
                 tc("tc_1", "spawn_agent", { name: "w1", task: "job-1" }),
                 tc("tc_2", "spawn_agent", { name: "w2", task: "job-2" }),
                 tc("tc_3", "spawn_agent", { name: "w3", task: "job-3" }),
@@ -166,10 +170,9 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
     await runtime.start();
 
     try {
-      const root = await runtime.openSession(
-        baseDescriptor("agent.main@215", { max_agent_depth: 1 }),
-        { actor: HOST_ACTOR },
-      );
+      const root = await runtime.openSession(baseDescriptor("agent.main@215", { max_agent_depth: 1 }), {
+        actor: HOST_ACTOR,
+      });
       const receipt = await runtime.client.send(root, "run 3 workers", {
         messageId: "m-root-1",
         actor: HOST_ACTOR,
@@ -213,7 +216,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
         if (!isChild) {
           if (callIdx === 1) {
             return new LLMResponse({
-              rawText: "", toolCalls: [
+              rawText: "",
+              toolCalls: [
                 tc("c1", "agent_ctl", { command: 'run --name a "task a"' }),
                 tc("c2", "agent_ctl", { command: 'run --name b "task b"' }),
                 tc("c3", "agent_ctl", { command: 'run --name c "task c"' }),
@@ -247,7 +251,10 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
         actor: HOST_ACTOR,
       });
       const r = await runtime.client.send(root, "go", { messageId: "m-par", actor: HOST_ACTOR });
-      const res = await runtime.client.wait(r.input_ref!, { actor: HOST_ACTOR, deadlineMs: Date.now() + 10_000 });
+      const res = await runtime.client.wait(r.input_ref!, {
+        actor: HOST_ACTOR,
+        deadlineMs: Date.now() + 10_000,
+      });
       expect(res.status).toBe("completed");
       expect(res.final_text).toBe("DONE:3");
       expect(maxParallel).toBeGreaterThanOrEqual(2);
@@ -281,7 +288,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
         if (!isChild) {
           if (callIdx === 1) {
             return new LLMResponse({
-              rawText: "", toolCalls: [tc("sp1", "spawn_agent", { name: "helper", task: "round1" })],
+              rawText: "",
+              toolCalls: [tc("sp1", "spawn_agent", { name: "helper", task: "round1" })],
             });
           }
           if (callIdx === 2) {
@@ -296,7 +304,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
               childSidCaptured,
             ]);
             return new LLMResponse({
-              rawText: "", toolCalls: [tc("ms2", "message_agent", { to: "helper", message: "round2 follow-up" })],
+              rawText: "",
+              toolCalls: [tc("ms2", "message_agent", { to: "helper", message: "round2 follow-up" })],
             });
           }
           return new LLMResponse({ rawText: "PARENT_FINISHED_SYNC_CONVO" });
@@ -325,7 +334,10 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
       });
       rootSid = root.session_id;
       const r = await runtime.client.send(root, "start", { messageId: "m-s2", actor: HOST_ACTOR });
-      const res = await runtime.client.wait(r.input_ref!, { actor: HOST_ACTOR, deadlineMs: Date.now() + 10_000 });
+      const res = await runtime.client.wait(r.input_ref!, {
+        actor: HOST_ACTOR,
+        deadlineMs: Date.now() + 10_000,
+      });
       expect(res.status).toBe("completed");
       expect(res.final_text).toBe("PARENT_FINISHED_SYNC_CONVO");
       expect(childTurnCount).toBe(2);
@@ -367,7 +379,9 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
 
       await runtime.port.final(batchA!, { status: "completed", finalText: "done-A", deliverToParent: true });
       const rowMid = await store.getSession(childSidCaptured);
-      const routeMid = JSON.parse(String(rowMid!.result_route_json)) as { sync_wait?: { message_id?: string } };
+      const routeMid = JSON.parse(String(rowMid!.result_route_json)) as {
+        sync_wait?: { message_id?: string };
+      };
       expect(routeMid.sync_wait?.message_id).toBe("msg-b");
       expect(rA.newly_accepted).toBe(true);
     } finally {
@@ -390,7 +404,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
         if (depth === 0) {
           if (callIdx === 1) {
             return new LLMResponse({
-              rawText: "", toolCalls: [tc("tc-l1", "spawn_agent", { name: "l1", task: "coordinate l2" })],
+              rawText: "",
+              toolCalls: [tc("tc-l1", "spawn_agent", { name: "l1", task: "coordinate l2" })],
             });
           }
           const toolOut = req.messages.find((m) => m.role === "tool")?.content;
@@ -401,12 +416,14 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
           const hasL2Result = userTexts.some((t) => t.includes("L2_DONE"));
           if (!hasL2Result && callIdx === 1) {
             return new LLMResponse({
-              rawText: "", toolCalls: [tc("tc-l2", "spawn_agent", { name: "l2", background: true, task: "do leaf work" })],
+              rawText: "",
+              toolCalls: [tc("tc-l2", "spawn_agent", { name: "l2", background: true, task: "do leaf work" })],
             });
           }
           if (!hasL2Result && callIdx === 2) {
             return new LLMResponse({
-              rawText: "", toolCalls: [tc("tc-pt", "pass_turn", { reason: "waiting for l2" })],
+              rawText: "",
+              toolCalls: [tc("tc-pt", "pass_turn", { reason: "waiting for l2" })],
             });
           }
           return new LLMResponse({ rawText: "L1_FINAL_WITH_L2" });
@@ -433,7 +450,10 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
         actor: HOST_ACTOR,
       });
       const r = await runtime.client.send(root, "go", { messageId: "m-l012", actor: HOST_ACTOR });
-      const res = await runtime.client.wait(r.input_ref!, { actor: HOST_ACTOR, deadlineMs: Date.now() + 10_000 });
+      const res = await runtime.client.wait(r.input_ref!, {
+        actor: HOST_ACTOR,
+        deadlineMs: Date.now() + 10_000,
+      });
       expect(res.status).toBe("completed");
       expect(res.final_text).toContain("L1_FINAL_WITH_L2");
 
@@ -484,7 +504,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
         if (!isChild) {
           if (callIdx === 1) {
             return new LLMResponse({
-              rawText: "", toolCalls: [
+              rawText: "",
+              toolCalls: [
                 tc("bgA", "spawn_agent", { name: "a", background: true, task: "a" }),
                 tc("bgB", "spawn_agent", { name: "b", background: true, task: "b" }),
                 tc("bgC", "spawn_agent", { name: "c", background: true, task: "c" }),
@@ -532,8 +553,14 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
               return origClientWait(ref, opts);
             };
             return new LLMResponse({
-              rawText: "", toolCalls: [
-                tc("wt1", "manage_agents", { action: "wait", target: ["a", "b", "c"], mode: "any", timeout_s: 10 }),
+              rawText: "",
+              toolCalls: [
+                tc("wt1", "manage_agents", {
+                  action: "wait",
+                  target: ["a", "b", "c"],
+                  mode: "any",
+                  timeout_s: 10,
+                }),
               ],
             });
           }
@@ -571,7 +598,10 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
       });
       rootSidWait = root.session_id;
       const r = await runtime.client.send(root, "start", { messageId: "m-wany", actor: HOST_ACTOR });
-      const res = await runtime.client.wait(r.input_ref!, { actor: HOST_ACTOR, deadlineMs: Date.now() + 10_000 });
+      const res = await runtime.client.wait(r.input_ref!, {
+        actor: HOST_ACTOR,
+        deadlineMs: Date.now() + 10_000,
+      });
       expect(res.status).toBe("completed");
       expect(waitAnyResult).not.toBeNull();
       const comp = (waitAnyResult!.completed as Array<{ name?: string }>) ?? [];
@@ -584,9 +614,12 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
 
       // Direct verification of promoteSyncWaitToAsync Branch A on 'interrupted' terminal status
       // + 6-part parent liveness fallback on cancel_seq mismatch & expired lease & owner_epoch mismatch.
-      const pTarget = await runtime.port.createSession(baseDescriptor("agent.wait@215", { max_agent_depth: 1 }), {
-        actor: HOST_ACTOR,
-      });
+      const pTarget = await runtime.port.createSession(
+        baseDescriptor("agent.wait@215", { max_agent_depth: 1 }),
+        {
+          actor: HOST_ACTOR,
+        },
+      );
       await runtime.port.accept(pTarget, "p-run", { messageId: "pm1", actor: HOST_ACTOR });
       const pBatch = await runtime.port.claim(pTarget, { nodeId: "n1", bootId: "b1", ttlS: 60 });
       expect(pBatch).not.toBeNull();
@@ -692,7 +725,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
         if (!isChild) {
           if (callIdx === 1) {
             return new LLMResponse({
-              rawText: "", toolCalls: [
+              rawText: "",
+              toolCalls: [
                 tc("d1", "spawn_agent", { name: "dup", background: true, task: "t1" }),
                 tc("d2", "spawn_agent", { name: "dup", background: true, task: "t2" }),
                 tc("r1", "spawn_agent", { name: "PARENT", background: true, task: "bad" }),
@@ -751,15 +785,24 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
         if (!isChild) {
           if (turnNum === 1) {
             if (callIdx === 1) {
-              return new LLMResponse({ rawText: "", toolCalls: [tc("l1", "spawn_agent", { name: "c1", task: "t1" })] });
+              return new LLMResponse({
+                rawText: "",
+                toolCalls: [tc("l1", "spawn_agent", { name: "c1", task: "t1" })],
+              });
             }
             if (callIdx === 2) {
-              return new LLMResponse({ rawText: "", toolCalls: [tc("l2", "spawn_agent", { name: "c2", task: "t2" })] });
+              return new LLMResponse({
+                rawText: "",
+                toolCalls: [tc("l2", "spawn_agent", { name: "c2", task: "t2" })],
+              });
             }
             return new LLMResponse({ rawText: "T1_OK" });
           }
           if (callIdx === 1) {
-            return new LLMResponse({ rawText: "", toolCalls: [tc("l3", "spawn_agent", { name: "c3", task: "t3" })] });
+            return new LLMResponse({
+              rawText: "",
+              toolCalls: [tc("l3", "spawn_agent", { name: "c3", task: "t3" })],
+            });
           }
           return new LLMResponse({ rawText: "T2_OK" });
         }
@@ -834,7 +877,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
         if (!isChild) {
           if (callIdx === 1) {
             return new LLMResponse({
-              rawText: "", toolCalls: [
+              rawText: "",
+              toolCalls: [
                 tc("ro1", "spawn_agent", { role: "coder", task: "audit" }),
                 tc("ro2", "spawn_agent", { role: "ghost", task: "missing" }),
               ],
@@ -904,7 +948,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
           llm: makeMockLlm(async (req, callIdx) => {
             if (callIdx === 1) {
               return new LLMResponse({
-                rawText: "", toolCalls: [
+                rawText: "",
+                toolCalls: [
                   tc("e1", "manage_agents", { action: "roles" }),
                   tc("e2", "spawn_agent", { role: "coder", task: "blocked" }),
                 ],
@@ -980,7 +1025,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
         if (!isChild) {
           if (callIdx === 1) {
             return new LLMResponse({
-              rawText: "", toolCalls: [
+              rawText: "",
+              toolCalls: [
                 tc("tf1", "agent_ctl", { command: "run --task-file good.md" }),
                 tc("tf2", "agent_ctl", { command: "run --task-file ../secret.txt" }),
                 tc("tf3", "agent_ctl", { command: "run --task-file .git/config" }),
@@ -1075,9 +1121,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
           }
           if (callIdx === 1) {
             return new LLMResponse({
-              rawText: "", toolCalls: [
-                tc("lf1", "agent_ctl", { command: 'run --name leaf1 --timeout 10 "work"' }),
-              ],
+              rawText: "",
+              toolCalls: [tc("lf1", "agent_ctl", { command: 'run --name leaf1 --timeout 10 "work"' })],
             });
           }
           const tOut = req.messages.filter((m) => m.role === "tool").at(-1)?.content;
@@ -1091,7 +1136,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
           leafToolNames = (req.tools ?? []).map((t) => t.function.name);
           leafCliDesc = req.tools?.find((t) => t.function.name === "agent_ctl")?.function.description ?? "";
           return new LLMResponse({
-            rawText: "", toolCalls: [
+            rawText: "",
+            toolCalls: [
               tc("c-bad", "agent_ctl", { command: 'run "nope"' }),
               tc("c-typo", "agent_ctl", { command: 'sned parent "oops"' }),
               tc("c-sync", "agent_ctl", { command: 'send parent "sync question"' }),
@@ -1106,7 +1152,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
           syncObservedResolve();
           await waitForParentTimeout;
           return new LLMResponse({
-            rawText: "", toolCalls: [tc("c-bg", "agent_ctl", { command: 'send --bg parent "HELLO_FROM_BG_LEAF"' })],
+            rawText: "",
+            toolCalls: [tc("c-bg", "agent_ctl", { command: 'send --bg parent "HELLO_FROM_BG_LEAF"' })],
           });
         }
         const tms = req.messages.filter((m) => m.role === "tool").map((m) => String(m.content));
@@ -1147,14 +1194,19 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
       };
 
       const r = await runtime.client.send(root, "spawn leaf", { messageId: "m-leaf", actor: HOST_ACTOR });
-      const res = await runtime.client.wait(r.input_ref!, { actor: HOST_ACTOR, deadlineMs: Date.now() + 10_000 });
+      const res = await runtime.client.wait(r.input_ref!, {
+        actor: HOST_ACTOR,
+        deadlineMs: Date.now() + 10_000,
+      });
       expect(res.status).toBe("completed");
       expect(res.final_text).toBe("PARENT_DONE_AFTER_DEMOTION");
 
       // Verify awaitSyncChildInput WaitTimeout Branch B actually ran end-to-end!
       expect(parentRunToolOutput).not.toBeNull();
       expect(parentRunToolOutput!.status).toBe("running_in_background");
-      expect(settledEvents.some((e) => e.degradedToBg === true && e.status === "running_in_background")).toBe(true);
+      expect(settledEvents.some((e) => e.degradedToBg === true && e.status === "running_in_background")).toBe(
+        true,
+      );
       expect(syncSendParentResp).toContain("parent_waiting_sync");
       expect(leafRunRejected).toContain("disabled at maximum agent depth");
       expect(leafTypoHint).toContain("Did you mean 'send'?");
@@ -1187,9 +1239,14 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
           llm: makeMockLlm(async (req, callIdx) => {
             if (!isChild) {
               if (callIdx === 1) {
-                return new LLMResponse({ rawText: "", toolCalls: [tc("ba1", "spawn_agent", { name: "fast", task: "go" })] });
+                return new LLMResponse({
+                  rawText: "",
+                  toolCalls: [tc("ba1", "spawn_agent", { name: "fast", task: "go" })],
+                });
               }
-              branchAToolOut = JSON.parse(String(req.messages.filter((m) => m.role === "tool").at(-1)?.content)) as Record<string, unknown>;
+              branchAToolOut = JSON.parse(
+                String(req.messages.filter((m) => m.role === "tool").at(-1)?.content),
+              ) as Record<string, unknown>;
               return new LLMResponse({ rawText: "BRANCH_A_OK" });
             }
             return new LLMResponse({ rawText: "FAST_SETTLED" });
@@ -1199,11 +1256,21 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
       });
       const hooksA = new AgentHooks();
       hooksA.register(HookPoint.SUBAGENT_SETTLED, (ctx) => settledA.push(ctx));
-      rtA = new Runtime({ store: storeA, factory: factoryA, nodeId: "n-a", capacity: 4, recoveryIntervalS: null, timersEnabled: false, hooks: hooksA });
+      rtA = new Runtime({
+        store: storeA,
+        factory: factoryA,
+        nodeId: "n-a",
+        capacity: 4,
+        recoveryIntervalS: null,
+        timersEnabled: false,
+        hooks: hooksA,
+      });
       mgrA = createSubagentManager({ runtime: rtA });
       await rtA.start();
       try {
-        const rA = await rtA.openSession(baseDescriptor("agent.brA@215", { max_agent_depth: 1 }), { actor: HOST_ACTOR });
+        const rA = await rtA.openSession(baseDescriptor("agent.brA@215", { max_agent_depth: 1 }), {
+          actor: HOST_ACTOR,
+        });
         rootSidA = rA.session_id;
         const origWaitA = rtA.client.wait.bind(rtA.client);
         rtA.client.wait = async (ref, opts) => {
@@ -1282,7 +1349,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
           }
           if (callIdx === 1) {
             return new LLMResponse({
-              rawText: "", toolCalls: [
+              rawText: "",
+              toolCalls: [
                 tc("h1", "agent_ctl", { command: "run --help" }),
                 tc("t1", "agent_ctl", { command: "rnu foo" }),
                 tc("f1", "agent_ctl", { command: "run --rloe x foo" }),
@@ -1300,7 +1368,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
             observedCli.flagTypo = tms[2]!;
             observedCli.aliasRun = tms[3]!;
             return new LLMResponse({
-              rawText: "", toolCalls: [
+              rawText: "",
+              toolCalls: [
                 tc("p1", "agent_ctl", { command: "list --tree" }),
                 tc("lg1", "agent_ctl", { command: "status r1" }),
               ],
@@ -1311,7 +1380,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
             observedCli.listAlias = tms.at(-2)!;
             observedCli.statusAlias = tms.at(-1)!;
             return new LLMResponse({
-              rawText: "", toolCalls: [
+              rawText: "",
+              toolCalls: [
                 tc("k1", "agent_ctl", { command: "cancel r1" }),
                 tc("l1s", "agent_ctl", { command: 'run --name l1_coord --bg "spawn l2"' }),
               ],
@@ -1324,7 +1394,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
         if (depth === 1) {
           if (desc.config.name === "l1_coord" && callIdx === 1) {
             return new LLMResponse({
-              rawText: "", toolCalls: [tc("l2s", "agent_ctl", { command: 'run --name l2_worker "leaf"' })],
+              rawText: "",
+              toolCalls: [tc("l2s", "agent_ctl", { command: 'run --name l2_worker "leaf"' })],
             });
           }
           await new Promise((r) => setTimeout(r, 80));
@@ -1362,8 +1433,14 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
       const root = await runtime.openSession(baseDescriptor("agent.cli12@215", { max_agent_depth: 2 }), {
         actor: HOST_ACTOR,
       });
-      const r = await runtime.client.send(root, "run cli checks", { messageId: "m-cli12", actor: HOST_ACTOR });
-      const res = await runtime.client.wait(r.input_ref!, { actor: HOST_ACTOR, deadlineMs: Date.now() + 10_000 });
+      const r = await runtime.client.send(root, "run cli checks", {
+        messageId: "m-cli12",
+        actor: HOST_ACTOR,
+      });
+      const res = await runtime.client.wait(r.input_ref!, {
+        actor: HOST_ACTOR,
+        deadlineMs: Date.now() + 10_000,
+      });
       expect(res.status).toBe("completed");
       expect(observedCli.help).toContain("agent_ctl run");
       expect(observedCli.help).toContain("--task-file");
@@ -1399,7 +1476,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
             if (!isChild) {
               if (callIdx === 1) {
                 return new LLMResponse({
-                  rawText: "", toolCalls: [tc("leg1", "spawn_agent", { task: "async legacy" })],
+                  rawText: "",
+                  toolCalls: [tc("leg1", "spawn_agent", { task: "async legacy" })],
                 });
               }
               const tOut = req.messages.find((m) => m.role === "tool")?.content;
@@ -1450,9 +1528,12 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
     });
 
     try {
-      const pTarget = await runtime.port.createSession(baseDescriptor("agent.p13@215", { max_agent_depth: 2 }), {
-        actor: HOST_ACTOR,
-      });
+      const pTarget = await runtime.port.createSession(
+        baseDescriptor("agent.p13@215", { max_agent_depth: 2 }),
+        {
+          actor: HOST_ACTOR,
+        },
+      );
       await runtime.port.accept(pTarget, "p-run", { messageId: "p13-m1", actor: HOST_ACTOR });
       const pBatch = await runtime.port.claim(pTarget, { nodeId: "n13", bootId: "b13", ttlS: 60 });
       const pActor = createTrustedActor("t1", "u1", pTarget.session_id);
@@ -1480,7 +1561,11 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
           messageId: "m-bad-wake",
           actor: pActor,
           wake: false,
-          syncWaitPatch: { message_id: "m-bad-wake", parent_owner_epoch: pBatch!.ownerEpoch, parent_cancel_seq: 0 },
+          syncWaitPatch: {
+            message_id: "m-bad-wake",
+            parent_owner_epoch: pBatch!.ownerEpoch,
+            parent_cancel_seq: 0,
+          },
         }),
       ).rejects.toMatchObject({ code: "invalid_options" });
 
@@ -1544,7 +1629,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
           if (depth === 0) {
             if (callIdx === 1) {
               return new LLMResponse({
-                rawText: "", toolCalls: [
+                rawText: "",
+                toolCalls: [
                   tc("s-idle", "spawn_agent", { name: "done_sib", task: "quick" }),
                   tc("s-l1", "spawn_agent", { name: "l1_wait", background: true, task: "spawn l2 and pass" }),
                 ],
@@ -1553,15 +1639,23 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
             if (callIdx === 2) {
               // Wait until l1_wait has entered waiting_continuation (execution_state='idle', wake_pending_count=0)
               const kids = await store.listChildren(rootSid14);
-              const l1Row = kids.find((k) => JSON.parse(String(k.descriptor_json)).config.name === "l1_wait")!;
-              const doneRow = kids.find((k) => JSON.parse(String(k.descriptor_json)).config.name === "done_sib")!;
+              const l1Row = kids.find(
+                (k) => JSON.parse(String(k.descriptor_json)).config.name === "l1_wait",
+              )!;
+              const doneRow = kids.find(
+                (k) => JSON.parse(String(k.descriptor_json)).config.name === "done_sib",
+              )!;
               // Put a passive wake=0 notice into done_sib to prove wait("all") does NOT treat it as active
-              await runtime.port.accept(createTargetRef(store.storeId, String(doneRow.session_id)), "passive", {
-                messageId: "pass-sib-1",
-                actor: HOST_ACTOR,
-                kind: "system_notice",
-                wake: false,
-              });
+              await runtime.port.accept(
+                createTargetRef(store.storeId, String(doneRow.session_id)),
+                "passive",
+                {
+                  messageId: "pass-sib-1",
+                  actor: HOST_ACTOR,
+                  kind: "system_notice",
+                  wake: false,
+                },
+              );
               const dl = Date.now() + 5000;
               while (Date.now() < dl) {
                 const wc = await store.db.fetchone(
@@ -1574,10 +1668,15 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
               }
               setTimeout(() => releaseL2(), 50);
               return new LLMResponse({
-                rawText: "", toolCalls: [tc("w-all", "manage_agents", { action: "wait", target: "all", mode: "all", timeout_s: 10 })],
+                rawText: "",
+                toolCalls: [
+                  tc("w-all", "manage_agents", { action: "wait", target: "all", mode: "all", timeout_s: 10 }),
+                ],
               });
             }
-            waitAllOut = JSON.parse(String(req.messages.filter((m) => m.role === "tool").at(-1)?.content)) as Record<string, unknown>;
+            waitAllOut = JSON.parse(
+              String(req.messages.filter((m) => m.role === "tool").at(-1)?.content),
+            ) as Record<string, unknown>;
             return new LLMResponse({ rawText: "P02_DONE" });
           }
           if (depth === 1) {
@@ -1586,10 +1685,14 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
             if (!users.some((u) => u.includes("L2_RESULT_P02"))) {
               if (callIdx === 1) {
                 return new LLMResponse({
-                  rawText: "", toolCalls: [tc("l2-bg", "spawn_agent", { name: "l2", background: true, task: "leaf" })],
+                  rawText: "",
+                  toolCalls: [tc("l2-bg", "spawn_agent", { name: "l2", background: true, task: "leaf" })],
                 });
               }
-              return new LLMResponse({ rawText: "", toolCalls: [tc("pt", "pass_turn", { reason: "wait l2" })] });
+              return new LLMResponse({
+                rawText: "",
+                toolCalls: [tc("pt", "pass_turn", { reason: "wait l2" })],
+              });
             }
             return new LLMResponse({ rawText: "L1_FINISHED_AFTER_L2" });
           }
@@ -1600,14 +1703,26 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
       };
     });
 
-    runtime = new Runtime({ store, factory, nodeId: "n14", capacity: 6, recoveryIntervalS: null, timersEnabled: false });
+    runtime = new Runtime({
+      store,
+      factory,
+      nodeId: "n14",
+      capacity: 6,
+      recoveryIntervalS: null,
+      timersEnabled: false,
+    });
     manager = createSubagentManager({ runtime });
     await runtime.start();
     try {
-      const root = await runtime.openSession(baseDescriptor("agent.p02@215", { max_agent_depth: 2 }), { actor: HOST_ACTOR });
+      const root = await runtime.openSession(baseDescriptor("agent.p02@215", { max_agent_depth: 2 }), {
+        actor: HOST_ACTOR,
+      });
       rootSid14 = root.session_id;
       const r = await runtime.client.send(root, "go", { messageId: "m-p02", actor: HOST_ACTOR });
-      const res = await runtime.client.wait(r.input_ref!, { actor: HOST_ACTOR, deadlineMs: Date.now() + 10_000 });
+      const res = await runtime.client.wait(r.input_ref!, {
+        actor: HOST_ACTOR,
+        deadlineMs: Date.now() + 10_000,
+      });
       expect(res.status).toBe("completed");
       expect(waitAllOut).not.toBeNull();
       expect(waitAllOut!.status).not.toBe("no_active_children");
@@ -1651,7 +1766,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
           if (!isChild) {
             if (callIdx === 1) {
               return new LLMResponse({
-                rawText: "", toolCalls: [
+                rawText: "",
+                toolCalls: [
                   tc("ad1", "spawn_agent", { name: "ro_adhoc", read_only: true, task: "inspect" }),
                   tc("rl1", "spawn_agent", { name: "ro_role", role: "research", task: "read" }),
                   tc("bl1", "spawn_agent", { role: "coder", task: "blocked by allowlist" }),
@@ -1671,7 +1787,14 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
       };
     });
 
-    runtime = new Runtime({ store, factory, nodeId: "n15", capacity: 6, recoveryIntervalS: null, timersEnabled: false });
+    runtime = new Runtime({
+      store,
+      factory,
+      nodeId: "n15",
+      capacity: 6,
+      recoveryIntervalS: null,
+      timersEnabled: false,
+    });
     manager = createSubagentManager({
       runtime,
       definitionCatalog: {
@@ -1688,7 +1811,10 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
           }
           return null;
         },
-        list: () => [{ name: "research", readOnly: true }, { name: "coder", readOnly: false }],
+        list: () => [
+          { name: "research", readOnly: true },
+          { name: "coder", readOnly: false },
+        ],
         allowedDefinitions: new Set(["research", "missing_allowed"]),
       },
       readOnlyPolicy: {
@@ -1699,7 +1825,9 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
     });
     await runtime.start();
     try {
-      const root = await runtime.openSession(baseDescriptor("agent.p03@215", { max_agent_depth: 1 }), { actor: HOST_ACTOR });
+      const root = await runtime.openSession(baseDescriptor("agent.p03@215", { max_agent_depth: 1 }), {
+        actor: HOST_ACTOR,
+      });
       const r = await runtime.client.send(root, "go", { messageId: "m-p03", actor: HOST_ACTOR });
       await runtime.client.wait(r.input_ref!, { actor: HOST_ACTOR, deadlineMs: Date.now() + 10_000 });
 
@@ -1726,7 +1854,10 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
       );
       // Reuse same factory but intercept tool output from roles() on turn 1
       const prevLen = toolOuts.length;
-      const rRo = await runtime.client.send(rootRo, "ro-roles", { messageId: "m-ro-roles", actor: HOST_ACTOR });
+      const rRo = await runtime.client.send(rootRo, "ro-roles", {
+        messageId: "m-ro-roles",
+        actor: HOST_ACTOR,
+      });
       await runtime.client.wait(rRo.input_ref!, { actor: HOST_ACTOR, deadlineMs: Date.now() + 10_000 });
       roParentRoles = JSON.parse(toolOuts[prevLen + 4]!) as { adhoc_ceiling?: { tools?: string[] } };
       expect(roParentRoles.adhoc_ceiling?.tools).not.toContain("write_file");
@@ -1745,8 +1876,12 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
     let manager!: ReturnType<typeof createSubagentManager>;
     let releaseA!: () => void;
     let releaseB!: () => void;
-    const gateA = new Promise<void>((r) => { releaseA = r; });
-    const gateB = new Promise<void>((r) => { releaseB = r; });
+    const gateA = new Promise<void>((r) => {
+      releaseA = r;
+    });
+    const gateB = new Promise<void>((r) => {
+      releaseB = r;
+    });
     let rootSid16 = "";
     let waitErrStr = "";
     let parentGotAsyncA = false;
@@ -1769,7 +1904,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
             }
             if (callIdx === 1) {
               return new LLMResponse({
-                rawText: "", toolCalls: [
+                rawText: "",
+                toolCalls: [
                   tc("spA", "spawn_agent", { name: "a", background: true, task: "a" }),
                   tc("spB", "spawn_agent", { name: "b", background: true, task: "b" }),
                 ],
@@ -1786,7 +1922,11 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
                 `SELECT item_id FROM pl_follow_up_queue WHERE session_id=? ORDER BY id ASC LIMIT 1`,
                 [bSid],
               );
-              bRoute.sync_wait = { message_id: String(bQueue!.item_id), parent_owner_epoch: 99999, parent_cancel_seq: 0 };
+              bRoute.sync_wait = {
+                message_id: String(bQueue!.item_id),
+                parent_owner_epoch: 99999,
+                parent_cancel_seq: 0,
+              };
               await store.db.execute(`UPDATE pl_sessions SET result_route_json=? WHERE session_id=?`, [
                 JSON.stringify(bRoute),
                 bSid,
@@ -1797,7 +1937,15 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
                 wake: true,
               });
               return new LLMResponse({
-                rawText: "", toolCalls: [tc("wt-fail", "manage_agents", { action: "wait", target: ["a", "b"], mode: "all", timeout_s: 10 })],
+                rawText: "",
+                toolCalls: [
+                  tc("wt-fail", "manage_agents", {
+                    action: "wait",
+                    target: ["a", "b"],
+                    mode: "all",
+                    timeout_s: 10,
+                  }),
+                ],
               });
             }
             waitErrStr = String(req.messages.filter((m) => m.role === "tool").at(-1)?.content ?? "");
@@ -1815,14 +1963,26 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
       };
     });
 
-    runtime = new Runtime({ store, factory, nodeId: "n16", capacity: 6, recoveryIntervalS: null, timersEnabled: false });
+    runtime = new Runtime({
+      store,
+      factory,
+      nodeId: "n16",
+      capacity: 6,
+      recoveryIntervalS: null,
+      timersEnabled: false,
+    });
     manager = createSubagentManager({ runtime });
     await runtime.start();
     try {
-      const root = await runtime.openSession(baseDescriptor("agent.p04@215", { max_agent_depth: 1 }), { actor: HOST_ACTOR });
+      const root = await runtime.openSession(baseDescriptor("agent.p04@215", { max_agent_depth: 1 }), {
+        actor: HOST_ACTOR,
+      });
       rootSid16 = root.session_id;
       const r = await runtime.client.send(root, "go", { messageId: "m-p04", actor: HOST_ACTOR });
-      const res = await runtime.client.wait(r.input_ref!, { actor: HOST_ACTOR, deadlineMs: Date.now() + 10_000 });
+      const res = await runtime.client.wait(r.input_ref!, {
+        actor: HOST_ACTOR,
+        deadlineMs: Date.now() + 10_000,
+      });
       expect(res.status).toBe("completed");
       expect(waitErrStr).toContain("active synchronous waiter");
 
@@ -1849,9 +2009,13 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
         return origPromote(target, opts);
       };
       let releaseSlow!: () => void;
-      const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
       let slowStartedResolve!: () => void;
-      const slowStarted = new Promise<void>((resolve) => { slowStartedResolve = resolve; });
+      const slowStarted = new Promise<void>((resolve) => {
+        slowStartedResolve = resolve;
+      });
       factory.register("agent.inv4@215", (desc) => {
         const reg = new ToolRegistry();
         createSubagentTools(manager).register(reg);
@@ -1859,7 +2023,10 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
         return {
           llm: makeMockLlm(async (_req, callIdx) => {
             if (!isChild && callIdx === 1) {
-              return new LLMResponse({ rawText: "", toolCalls: [tc("inv4", "spawn_agent", { name: "slow", task: "hang" })] });
+              return new LLMResponse({
+                rawText: "",
+                toolCalls: [tc("inv4", "spawn_agent", { name: "slow", task: "hang" })],
+              });
             }
             if (isChild) {
               slowStartedResolve();
@@ -1870,24 +2037,40 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
           toolRegistry: reg,
         };
       });
-      const invRoot = await runtime.openSession(baseDescriptor("agent.inv4@215", { max_agent_depth: 1 }), { actor: HOST_ACTOR });
+      const invRoot = await runtime.openSession(baseDescriptor("agent.inv4@215", { max_agent_depth: 1 }), {
+        actor: HOST_ACTOR,
+      });
       const invRec = await runtime.client.send(invRoot, "go", { messageId: "m-inv4", actor: HOST_ACTOR });
       await slowStarted;
       await runtime.client.cancel(invRoot, { actor: HOST_ACTOR, scope: "subtree", reason: "user abort" });
       releaseSlow();
-      const invRes = await runtime.client.wait(invRec.input_ref!, { actor: HOST_ACTOR, deadlineMs: Date.now() + 5000 });
+      const invRes = await runtime.client.wait(invRec.input_ref!, {
+        actor: HOST_ACTOR,
+        deadlineMs: Date.now() + 5000,
+      });
       expect(invRes.status).toBe("cancelled");
       expect(promoteCallsOnAbort).toBe(0);
 
       // 6-part guard: owner_epoch mismatch falls back to async parent delivery
-      const pT = await runtime.port.createSession(baseDescriptor("agent.p04@215", { max_agent_depth: 1 }), { actor: HOST_ACTOR });
+      const pT = await runtime.port.createSession(baseDescriptor("agent.p04@215", { max_agent_depth: 1 }), {
+        actor: HOST_ACTOR,
+      });
       await runtime.port.accept(pT, "p-run", { messageId: "ep-m1", actor: HOST_ACTOR });
       const pB = await runtime.port.claim(pT, { nodeId: "n16", bootId: "b16", ttlS: 60 });
       const pAct = createTrustedActor("t1", "u1", pT.session_id);
       const chEp = await runtime.port.createChild(baseDescriptor("agent.p04@215", { agent_depth: 1 }), {
         parent: pT,
         actor: pAct,
-        callRef: { store_id: store.storeId, session_id: pT.session_id, id: 1, seq: 1, role: "assistant", tool_call_id: "tc-ep", send_index: 1, round_index: 0 },
+        callRef: {
+          store_id: store.storeId,
+          session_id: pT.session_id,
+          id: 1,
+          seq: 1,
+          role: "assistant",
+          tool_call_id: "tc-ep",
+          send_index: 1,
+          round_index: 0,
+        },
         toolCallId: "tc-ep",
         body: "epoch-mismatch",
         syncWait: { parent_owner_epoch: pB!.ownerEpoch + 99, parent_cancel_seq: pB!.cancelSeq },
@@ -1987,7 +2170,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
               }
               if (callIdx === 1) {
                 return new LLMResponse({
-                  rawText: "", toolCalls: [
+                  rawText: "",
+                  toolCalls: [
                     tc("j1", "spawn_agent", { name: "leaf_json", background: true, task: "check json leaf" }),
                     tc("j2", "spawn_agent", { name: "forbidden_by_hook", task: "nope" }),
                     tc("tf-ro", "spawn_agent", { task_file: path.join(roDir, "spec.md") }),
@@ -2007,7 +2191,9 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
                 }
                 // Attach a linked non-agent `session_kind='background'` child under leaf_json to test P1-1 kill()!
                 const kids = await store.listChildren(rootSid17);
-                const leafRow = kids.find((k) => JSON.parse(String(k.descriptor_json)).config.name === "leaf_json")!;
+                const leafRow = kids.find(
+                  (k) => JSON.parse(String(k.descriptor_json)).config.name === "leaf_json",
+                )!;
                 const leafTarget = createTargetRef(store.storeId, String(leafRow.session_id));
                 const leafActor = createTrustedActor("t1", "u1", String(leafRow.session_id));
                 const bgChild = await runtime.port.createChild(
@@ -2015,7 +2201,16 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
                   {
                     parent: leafTarget,
                     actor: leafActor,
-                    callRef: { store_id: store.storeId, session_id: leafTarget.session_id, id: 1, seq: 1, role: "assistant", tool_call_id: "bg-k", send_index: 1, round_index: 0 },
+                    callRef: {
+                      store_id: store.storeId,
+                      session_id: leafTarget.session_id,
+                      id: 1,
+                      seq: 1,
+                      role: "assistant",
+                      tool_call_id: "bg-k",
+                      send_index: 1,
+                      round_index: 0,
+                    },
                     toolCallId: "bg-k",
                     body: "bg work",
                     cancelPropagation: "linked",
@@ -2024,17 +2219,21 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
                 );
                 bgChildSid = bgChild.target.session_id;
                 return new LLMResponse({
-                  rawText: "", toolCalls: [tc("k-leaf", "manage_agents", { action: "kill", target: "leaf_json" })],
+                  rawText: "",
+                  toolCalls: [tc("k-leaf", "manage_agents", { action: "kill", target: "leaf_json" })],
                 });
               }
-              killOut = JSON.parse(String(req.messages.filter((m) => m.role === "tool").at(-1)?.content)) as Record<string, unknown>;
+              killOut = JSON.parse(
+                String(req.messages.filter((m) => m.role === "tool").at(-1)?.content),
+              ) as Record<string, unknown>;
               s17Turn1Done = true;
               return new LLMResponse({ rawText: "TURN1_OK" });
             }
             if (lruTurn === 3) {
               if (callIdx === 1) {
                 return new LLMResponse({
-                  rawText: "", toolCalls: [tc("u4", "spawn_agent", { name: "lru_d", task: "d" })],
+                  rawText: "",
+                  toolCalls: [tc("u4", "spawn_agent", { name: "lru_d", task: "d" })],
                 });
               }
               return new LLMResponse({ rawText: "TURN3_OK" });
@@ -2042,7 +2241,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
             // Turn 2: test LRU touchedByTurn & SessionBusy tolerance (maxOpenChildren = 2)
             if (callIdx === 1) {
               return new LLMResponse({
-                rawText: "", toolCalls: [
+                rawText: "",
+                toolCalls: [
                   tc("u1", "spawn_agent", { name: "lru_a", task: "a" }),
                   tc("u2", "spawn_agent", { name: "lru_b", task: "b" }),
                 ],
@@ -2050,7 +2250,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
             }
             if (callIdx === 2) {
               return new LLMResponse({
-                rawText: "", toolCalls: [tc("u3", "spawn_agent", { name: "lru_c", task: "c" })],
+                rawText: "",
+                toolCalls: [tc("u3", "spawn_agent", { name: "lru_c", task: "c" })],
               });
             }
             return new LLMResponse({ rawText: "TURN2_OK" });
@@ -2061,7 +2262,8 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
             if (callIdx === 1) {
               jsonLeafTools = (req.tools ?? []).map((t) => t.function.name);
               return new LLMResponse({
-                rawText: "", toolCalls: [tc("lp", "message_agent", { to: "parent", message: "hi from json leaf" })],
+                rawText: "",
+                toolCalls: [tc("lp", "message_agent", { to: "parent", message: "hi from json leaf" })],
               });
             }
             const tOut = String(req.messages.filter((m) => m.role === "tool").at(-1)?.content ?? "");
@@ -2090,7 +2292,9 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
     manager = createSubagentManager({ runtime, hooks: mgrHooks, maxOpenChildren: 2 });
     await runtime.start();
     try {
-      const root = await runtime.openSession(baseDescriptor("agent.s17@215", { max_agent_depth: 1 }), { actor: HOST_ACTOR });
+      const root = await runtime.openSession(baseDescriptor("agent.s17@215", { max_agent_depth: 1 }), {
+        actor: HOST_ACTOR,
+      });
       rootSid17 = root.session_id;
       lruTurn = 1;
       const r1 = await runtime.client.send(root, "turn1", { messageId: "m-17-1", actor: HOST_ACTOR });
@@ -2151,7 +2355,9 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
       const r3 = await runtime.client.send(root, "turn3", { messageId: "m-17-3", actor: HOST_ACTOR });
       await runtime.client.wait(r3.input_ref!, { actor: HOST_ACTOR, deadlineMs: Date.now() + 10_000 });
       expect(threwBusyOnce).toBe(true);
-      const closedCountAfterT3 = (await store.listChildren(rootSid17)).filter((k) => String(k.lifecycle) === "closed").length;
+      const closedCountAfterT3 = (await store.listChildren(rootSid17)).filter(
+        (k) => String(k.lifecycle) === "closed",
+      ).length;
       expect(closedCountAfterT3).toBeGreaterThanOrEqual(2);
     } finally {
       await runtime.aclose({ closeStore: true });
@@ -2204,7 +2410,11 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
       const reg = new ToolRegistry();
       createSubagentTools(manager).register(reg);
       reg.register(
-        { name: "write_file", description: "dummy write_file", inputSchema: { type: "object", properties: {} } },
+        {
+          name: "write_file",
+          description: "dummy write_file",
+          inputSchema: { type: "object", properties: {} },
+        },
         async () => "ok",
       );
       const depth = Number(desc.config.agent_depth ?? 0);
@@ -2232,7 +2442,11 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
               return new LLMResponse({
                 rawText: "",
                 toolCalls: [
-                  tc("role_ro_clean", "spawn_agent", { task: "check ro", role: "ro_no_tools", name: "ro_clean" }),
+                  tc("role_ro_clean", "spawn_agent", {
+                    task: "check ro",
+                    role: "ro_no_tools",
+                    name: "ro_clean",
+                  }),
                   tc("ps_open", "manage_agents", { action: "ps" }),
                   tc("ps_all", "manage_agents", { action: "ps", all: true }),
                   tc("spawn_slow", "spawn_agent", { task: "slow", name: "slow_killer", background: true }),
@@ -2242,7 +2456,10 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
             if (callIdx === 3) {
               const tms = req.messages.filter((m) => m.role === "tool").slice(-4);
               box.psResultAfter205 = JSON.parse(String(tms[1]?.content ?? "{}")) as Record<string, unknown>;
-              box.psAllResultAfter205 = JSON.parse(String(tms[2]?.content ?? "{}")) as Record<string, unknown>;
+              box.psAllResultAfter205 = JSON.parse(String(tms[2]?.content ?? "{}")) as Record<
+                string,
+                unknown
+              >;
               return new LLMResponse({
                 rawText: "",
                 toolCalls: [tc("kill_slow", "manage_agents", { action: "kill", target: "slow_killer" })],
@@ -2267,7 +2484,9 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
             if (callIdx === 1) {
               return new LLMResponse({
                 rawText: "",
-                toolCalls: [tc("ask_p", "message_agent", { to: "parent", message: "hello despite stale sw" })],
+                toolCalls: [
+                  tc("ask_p", "message_agent", { to: "parent", message: "hello despite stale sw" }),
+                ],
               });
             }
             box.sendParentResultAfterStaleSw = JSON.parse(
@@ -2326,7 +2545,9 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
       const now = Date.now() - 100_000;
       for (let i = 0; i < 205; i++) {
         const sid = `ses_closed_${String(i).padStart(3, "0")}`;
-        const descJson = JSON.stringify(baseDescriptor("agent.post18@215", { name: `old_${i}`, agent_depth: 1 }));
+        const descJson = JSON.stringify(
+          baseDescriptor("agent.post18@215", { name: `old_${i}`, agent_depth: 1 }),
+        );
         await store.db.execute(
           `INSERT INTO ${store.t.sessions} (session_id, tenant_id, principal_id, session_kind, lifecycle, execution_state, ` +
             "parent_session_id, root_session_id, depth, send_index, next_seq, pending_count, pending_bytes, wake_pending_count, " +
@@ -2401,9 +2622,9 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
       expect(roTools).not.toContain("read_file");
 
       // Assert P1-6: ps (default open) found alive_206 + ro_clean despite 205 earlier closed rows; ps --all returned DESC (newest first)
-      const openAgents = ((box.psResultAfter205?.agents ?? []) as Array<{ name?: string; session_id: string }>);
+      const openAgents = (box.psResultAfter205?.agents ?? []) as Array<{ name?: string; session_id: string }>;
       expect(openAgents.some((a) => a.name === "alive_206" && a.session_id === child206Sid)).toBe(true);
-      const allAgents = ((box.psAllResultAfter205?.agents ?? []) as Array<{ name?: string }>);
+      const allAgents = (box.psAllResultAfter205?.agents ?? []) as Array<{ name?: string }>;
       expect(allAgents[0]?.name).not.toBe("old_0"); // DESC puts newest first!
 
       // Assert Core P2: omitted wait target defaulted to 'all' (returning no_active_children) & slow_killer closed cleanly
@@ -2450,10 +2671,10 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
           parent_cancel_seq: Number(rootRowNow!.cancel_seq),
         },
       });
-      await store.db.execute(
-        `UPDATE ${store.t.sessions} SET result_route_json=? WHERE session_id=?`,
-        [staleRoute, staleChild.target.session_id],
-      );
+      await store.db.execute(`UPDATE ${store.t.sessions} SET result_route_json=? WHERE session_id=?`, [
+        staleRoute,
+        staleChild.target.session_id,
+      ]);
       const rStale = await runtime.client.send(staleChild.target, "wake async", {
         messageId: "m-p18-stale-2",
         actor: HOST_ACTOR,
@@ -2520,8 +2741,9 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
     manager = createSubagentManager({ runtime });
     // NEW-P1-2: Schema description accurately reflects mutual exclusion matching runtime
     const toolset = createSubagentTools(manager);
-    const props = (toolset.spawn_agent.definition.inputSchema as { properties: Record<string, { description: string }> })
-      .properties;
+    const props = (
+      toolset.spawn_agent.definition.inputSchema as { properties: Record<string, { description: string }> }
+    ).properties;
     expect(props.task!.description).toContain("mutually exclusive");
     expect(props.task_file!.description).toContain("mutually exclusive");
 
@@ -2548,8 +2770,14 @@ describe("Design 297 Wave 1: SubagentManager, sync_wait, cli_kit & dual shells",
       expect(drainedRes.final_text).toBe("FUSE_DRAIN_OK");
 
       // OBS-P2-2: Turn 1 SUBAGENT_SPAWNED fires strictly BEFORE child LLM starts
-      const rOrd = await runtime.client.send(root, "spawn order", { messageId: "m-ord-1", actor: HOST_ACTOR });
-      const ordRes = await runtime.client.wait(rOrd.input_ref!, { actor: HOST_ACTOR, deadlineMs: Date.now() + 5000 });
+      const rOrd = await runtime.client.send(root, "spawn order", {
+        messageId: "m-ord-1",
+        actor: HOST_ACTOR,
+      });
+      const ordRes = await runtime.client.wait(rOrd.input_ref!, {
+        actor: HOST_ACTOR,
+        deadlineMs: Date.now() + 5000,
+      });
       expect(ordRes.status).toBe("completed");
       expect(orderLog.indexOf("hook:SUBAGENT_SPAWNED")).toBeGreaterThanOrEqual(0);
       expect(orderLog.indexOf("child:LLM_START")).toBeGreaterThan(orderLog.indexOf("hook:SUBAGENT_SPAWNED"));

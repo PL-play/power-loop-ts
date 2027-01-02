@@ -86,11 +86,7 @@ export interface SubagentRoleSummary {
 
 export type CatalogDefinitionLookup = (
   ctx: DefinitionLookupContext,
-) =>
-  | ResolvedAgentDefinition
-  | null
-  | undefined
-  | Promise<ResolvedAgentDefinition | null | undefined>;
+) => ResolvedAgentDefinition | null | undefined | Promise<ResolvedAgentDefinition | null | undefined>;
 
 export interface DefinitionCatalog {
   resolve: CatalogDefinitionLookup;

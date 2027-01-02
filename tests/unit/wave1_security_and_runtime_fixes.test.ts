@@ -6,25 +6,19 @@ import { validateRuntimeDescriptor } from "../../src/canonical/descriptors.js";
 import { createTrustedActor } from "../../src/canonical/identifiers.js";
 import { runWithToolRuntimeContext, ToolRegistry } from "../../src/core/tools.js";
 import { type LLMRequest, LLMResponse, type LLMService } from "../../src/llm/types.js";
-import {
-  mergeResolvedDefinition,
-  ResolvedAgentDefinition,
-} from "../../src/runtime/definition_lookup.js";
+import { mergeResolvedDefinition, ResolvedAgentDefinition } from "../../src/runtime/definition_lookup.js";
 import { RegistryRuntimeFactory } from "../../src/runtime/factory.js";
 import { Runtime } from "../../src/runtime/runtime.js";
 import { createMessageAgentTool, createSpawnAgentTool } from "../../src/runtime/subagents.js";
 import { SqliteDatabase } from "../../src/store/backends/sqlite.js";
+import type { SqlParam } from "../../src/store/db.js";
 import { ensureTaskSchema } from "../../src/store/schema.js";
 import { SessionStore } from "../../src/store/session_store.js";
 import { runLoadSkill } from "../../src/tools/skills.js";
-import type { SqlParam } from "../../src/store/db.js";
-import { prepareWorkflow } from "../../src/workflow/tool.js";
 import { WorkflowSpec } from "../../src/workflow/spec.js";
+import { prepareWorkflow } from "../../src/workflow/tool.js";
 
-function makeDescriptor(
-  definitionRef = "wave1.agent@215",
-  config: Record<string, unknown> = {},
-) {
+function makeDescriptor(definitionRef = "wave1.agent@215", config: Record<string, unknown> = {}) {
   return validateRuntimeDescriptor({
     schema_version: 2,
     kind: "agent",
@@ -161,9 +155,9 @@ describe("Wave 1 security & runtime fixes (P0-1, P0-2, P0-4, P1-6, P1-7, P1-8, P
       );
 
     // P0-1: escalation via null-tools definition blocked
-    await expect(
-      runSpawn({ definition: "open_null", task: "hack", tools: ["bash"] }),
-    ).rejects.toThrow(/exceed parent tool grant/i);
+    await expect(runSpawn({ definition: "open_null", task: "hack", tools: ["bash"] })).rejects.toThrow(
+      /exceed parent tool grant/i,
+    );
     await expect(
       runSpawn({ definition: "open_null", task: "hack", skills: ["admin-skill"] }),
     ).rejects.toThrow(/exceed parent skill grant/i);
@@ -248,14 +242,32 @@ describe("Wave 1 security & runtime fixes (P0-1, P0-2, P0-4, P1-6, P1-7, P1-8, P
     const mid = await rt.port.createChild(makeDescriptor("wave1.agent@215", { max_agent_depth: 3 }), {
       parent: root,
       actor: createTrustedActor("t1", "u1", root.session_id),
-      callRef: { store_id: storeId, session_id: root.session_id, id: 1, seq: 1, role: "assistant", tool_call_id: "tc1", send_index: 1, round_index: 0 },
+      callRef: {
+        store_id: storeId,
+        session_id: root.session_id,
+        id: 1,
+        seq: 1,
+        role: "assistant",
+        tool_call_id: "tc1",
+        send_index: 1,
+        round_index: 0,
+      },
       toolCallId: "tc1",
       body: "mid work",
     });
     const grand = await rt.port.createChild(makeDescriptor("wave1.agent@215", { max_agent_depth: 3 }), {
       parent: mid.target,
       actor: createTrustedActor("t1", "u1", mid.target.session_id),
-      callRef: { store_id: storeId, session_id: mid.target.session_id, id: 1, seq: 1, role: "assistant", tool_call_id: "tc2", send_index: 1, round_index: 0 },
+      callRef: {
+        store_id: storeId,
+        session_id: mid.target.session_id,
+        id: 1,
+        seq: 1,
+        role: "assistant",
+        tool_call_id: "tc2",
+        send_index: 1,
+        round_index: 0,
+      },
       toolCallId: "tc2",
       body: "grand work",
     });
@@ -263,7 +275,16 @@ describe("Wave 1 security & runtime fixes (P0-1, P0-2, P0-4, P1-6, P1-7, P1-8, P
     const grand2 = await rt.port.createChild(makeDescriptor("wave1.agent@215", { max_agent_depth: 3 }), {
       parent: mid.target,
       actor: createTrustedActor("t1", "u1", mid.target.session_id),
-      callRef: { store_id: storeId, session_id: mid.target.session_id, id: 2, seq: 2, role: "assistant", tool_call_id: "tc2b", send_index: 1, round_index: 0 },
+      callRef: {
+        store_id: storeId,
+        session_id: mid.target.session_id,
+        id: 2,
+        seq: 2,
+        role: "assistant",
+        tool_call_id: "tc2b",
+        send_index: 1,
+        round_index: 0,
+      },
       toolCallId: "tc2b",
       body: "grand 2 work",
     });
@@ -338,27 +359,51 @@ describe("Wave 1 security & runtime fixes (P0-1, P0-2, P0-4, P1-6, P1-7, P1-8, P
     const child = await rt.port.createChild(makeDescriptor("wave1.agent@215", { max_agent_depth: 3 }), {
       parent: root,
       actor: createTrustedActor("t1", "u1", root.session_id),
-      callRef: { store_id: storeId, session_id: root.session_id, id: 1, seq: 1, role: "assistant", tool_call_id: "tc1", send_index: 1, round_index: 0 },
+      callRef: {
+        store_id: storeId,
+        session_id: root.session_id,
+        id: 1,
+        seq: 1,
+        role: "assistant",
+        tool_call_id: "tc1",
+        send_index: 1,
+        round_index: 0,
+      },
       toolCallId: "tc1",
       body: "child work",
     });
     const grand = await rt.port.createChild(makeDescriptor("wave1.agent@215", { max_agent_depth: 3 }), {
       parent: child.target,
       actor: createTrustedActor("t1", "u1", child.target.session_id),
-      callRef: { store_id: storeId, session_id: child.target.session_id, id: 1, seq: 1, role: "assistant", tool_call_id: "tc2", send_index: 1, round_index: 0 },
+      callRef: {
+        store_id: storeId,
+        session_id: child.target.session_id,
+        id: 1,
+        seq: 1,
+        role: "assistant",
+        tool_call_id: "tc2",
+        send_index: 1,
+        round_index: 0,
+      },
       toolCallId: "tc2",
       body: "grand work",
     });
-    const wfNode = await rt.port.createChild(
-      makeDescriptor("wave1.agent@215", { workflow_node: true }),
-      {
-        parent: root,
-        actor: createTrustedActor("t1", "u1", root.session_id),
-        callRef: { store_id: storeId, session_id: root.session_id, id: 2, seq: 2, role: "assistant", tool_call_id: "tc3", send_index: 1, round_index: 0 },
-        toolCallId: "tc3",
-        body: "wf node",
+    const wfNode = await rt.port.createChild(makeDescriptor("wave1.agent@215", { workflow_node: true }), {
+      parent: root,
+      actor: createTrustedActor("t1", "u1", root.session_id),
+      callRef: {
+        store_id: storeId,
+        session_id: root.session_id,
+        id: 2,
+        seq: 2,
+        role: "assistant",
+        tool_call_id: "tc3",
+        send_index: 1,
+        round_index: 0,
       },
-    );
+      toolCallId: "tc3",
+      body: "wf node",
+    });
 
     const msgTool = createMessageAgentTool({ runtime: rt });
     const callAs = (callerSid: string, ownerEpoch: number | null, args: Record<string, unknown>) =>
@@ -378,25 +423,36 @@ describe("Wave 1 security & runtime fixes (P0-1, P0-2, P0-4, P1-6, P1-7, P1-8, P
 
     // Self-messaging forbidden
     await expect(
-      callAs(root.session_id, null, { action: "send", target_session_id: root.session_id, message: "hi self" }),
+      callAs(root.session_id, null, {
+        action: "send",
+        target_session_id: root.session_id,
+        message: "hi self",
+      }),
     ).rejects.toThrow(/own session/i);
 
     // Grandchild-messaging forbidden (non-adjacent)
     await expect(
-      callAs(root.session_id, null, { action: "send", target_session_id: grand.target.session_id, message: "skip" }),
+      callAs(root.session_id, null, {
+        action: "send",
+        target_session_id: grand.target.session_id,
+        message: "skip",
+      }),
     ).rejects.toThrow(/direct agent child/i);
 
     // Workflow node target forbidden
     await expect(
-      callAs(root.session_id, null, { action: "send", target_session_id: wfNode.target.session_id, message: "wf" }),
+      callAs(root.session_id, null, {
+        action: "send",
+        target_session_id: wfNode.target.session_id,
+        message: "wf",
+      }),
     ).rejects.toThrow(/direct agent child/i);
 
     // Non-root parent (child) -> direct child (grand) with cleared result_route_json:
     // wraps envelope, installs replyRoute on grand, AND stamps has_async_waits on child!
-    await rawDb.execute(
-      `UPDATE ${store.t.sessions} SET result_route_json=NULL WHERE session_id=?`,
-      [grand.target.session_id],
-    );
+    await rawDb.execute(`UPDATE ${store.t.sessions} SET result_route_json=NULL WHERE session_id=?`, [
+      grand.target.session_id,
+    ]);
     await rawDb.execute(
       `UPDATE ${store.t.sessions} SET execution_state='running', owner_node_id='n1', owner_boot_id='b1', owner_lease_until_ms=?, owner_epoch=7 WHERE session_id=?`,
       [Date.now() + 60_000, child.target.session_id],

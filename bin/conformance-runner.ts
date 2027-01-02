@@ -1229,7 +1229,10 @@ class TsConformanceSut {
         assert(sAfter && sAfter.lifecycle === "open" && sAfter.execution_state === "idle");
         assert(asInt(sAfter.pending_count) === 1 && asInt(sAfter.wake_pending_count) === 0);
         assert(qAfter && qAfter.status === "pending");
-        return { passed: true, details: { lifecycle: sAfter.lifecycle, pending_count: asInt(sAfter.pending_count) } };
+        return {
+          passed: true,
+          details: { lifecycle: sAfter.lifecycle, pending_count: asInt(sAfter.pending_count) },
+        };
       }
 
       throw new RuntimeRequestError("invalid_options", `unknown inbox scenario '${scenario}'`);

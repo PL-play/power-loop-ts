@@ -1153,7 +1153,7 @@ export const runGlob: ToolHandler = async (args) => {
     }
     const walk = async (curTarget: ResolvedFileTarget, relDir: string): Promise<void> => {
       if (scanCapped) return;
-      let entries;
+      let entries: Awaited<ReturnType<typeof backend.readdir>>;
       try {
         entries = await backend.readdir(curTarget);
       } catch {
@@ -1214,7 +1214,10 @@ export const runGlob: ToolHandler = async (args) => {
         : `No files matching '${searchPattern}' in ${displayPath(base, env)}`;
     }
     const limited = matches.slice(0, maxResults);
-    const lines = [`[searched in: ${displayPath(base, env)}]`, ...limited.map((m) => displayPath(m.abs, env))];
+    const lines = [
+      `[searched in: ${displayPath(base, env)}]`,
+      ...limited.map((m) => displayPath(m.abs, env)),
+    ];
     if (matches.length > maxResults) {
       lines.push(`... and ${matches.length - maxResults} more`);
     }
@@ -1434,7 +1437,7 @@ async function grepWithBackend(
   } else if (baseStat.isDirectory) {
     const walk = async (curTarget: ResolvedFileTarget, relDir: string): Promise<void> => {
       if (files.length >= MAX_GREP_FILES || options.signal?.aborted) return;
-      let entries;
+      let entries: Awaited<ReturnType<typeof backend.readdir>>;
       try {
         entries = await backend.readdir(curTarget);
       } catch {
@@ -1536,10 +1539,7 @@ export const runGrep: ToolHandler = async (args) => {
       const remoteHits = includeHidden
         ? remoteHitsRaw
         : remoteHitsRaw.filter(
-            (h) =>
-              !h.path
-                .split("/")
-                .some((seg) => seg.startsWith(".") && seg !== "." && seg !== ".."),
+            (h) => !h.path.split("/").some((seg) => seg.startsWith(".") && seg !== "." && seg !== ".."),
           );
       const limited = remoteHits.slice(0, maxResults);
       if (limited.length === 0) return `No matches for '${pattern}' in ${displayPath(base, env)}`;

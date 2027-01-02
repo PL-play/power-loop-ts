@@ -172,7 +172,11 @@ export function lexicalResolveTarget(
   }
 
   if (isSubpath(candidate, workspaceDir)) {
-    return { rootKind: "workspace", rootPath: workspaceDir, relPath: toPosixRelPath(workspaceDir, candidate) };
+    return {
+      rootKind: "workspace",
+      rootPath: workspaceDir,
+      relPath: toPosixRelPath(workspaceDir, candidate),
+    };
   }
 
   if (homeDir !== null && isSubpath(candidate, homeDir)) {
@@ -192,7 +196,11 @@ export function lexicalResolveTarget(
           }
           return { rootKind: "skills", rootPath: skillsDir, relPath: toPosixRelPath(skillsDir, candidate) };
         }
-        return { rootKind: "workspace", rootPath: allowedRoot, relPath: toPosixRelPath(allowedRoot, candidate) };
+        return {
+          rootKind: "workspace",
+          rootPath: allowedRoot,
+          relPath: toPosixRelPath(allowedRoot, candidate),
+        };
       }
     }
     throw new Error(
@@ -295,7 +303,11 @@ export class LocalFileBackend implements FileBackend {
             }
             return { rootKind: "skills", rootPath: skillsDir, relPath: toPosixRelPath(skillsDir, candidate) };
           }
-          return { rootKind: "workspace", rootPath: allowedRoot, relPath: toPosixRelPath(allowedRoot, candidate) };
+          return {
+            rootKind: "workspace",
+            rootPath: allowedRoot,
+            relPath: toPosixRelPath(allowedRoot, candidate),
+          };
         }
       }
       throw new Error(

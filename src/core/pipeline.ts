@@ -41,7 +41,6 @@ import type { NotesPolicy } from "../tools/notes.js";
 import { CHARS_PER_TOKEN, estimateTextTokens, estimateTokens } from "./budget.js";
 import { buildCompactNoteMessage, type CompactionPlan, type Compactor, DefaultCompactor } from "./compact.js";
 import { AgentEventBus, AgentEventType } from "./events.js";
-import { parseStructured, StructuredOutputError } from "./structured.js";
 import { type FoldStrategy, foldDue } from "./fold.js";
 import {
   foldToolRoundsWithMessages,
@@ -90,6 +89,7 @@ import { requestRepairKind } from "./retry_repair.js";
 import { getCurrentRunnerContext } from "./runner.js";
 import type { RuntimeProjector } from "./runtime_projector.js";
 import type { StopPolicy } from "./stop_policy.js";
+import { parseStructured, StructuredOutputError } from "./structured.js";
 import { resolveRuntimeSystemPrompt } from "./system_prompt.js";
 import {
   asyncCapableFor,
@@ -2488,10 +2488,7 @@ export class AgentPipeline {
               ? (rf.json_schema as Record<string, unknown>)
               : null;
           const schema =
-            jsBlock &&
-            jsBlock.schema &&
-            typeof jsBlock.schema === "object" &&
-            !Array.isArray(jsBlock.schema)
+            jsBlock && jsBlock.schema && typeof jsBlock.schema === "object" && !Array.isArray(jsBlock.schema)
               ? (jsBlock.schema as Record<string, unknown>)
               : null;
           try {

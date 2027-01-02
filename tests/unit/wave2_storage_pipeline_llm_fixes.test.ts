@@ -138,11 +138,11 @@ describe("Wave 2 storage, lifecycle, pipeline & LLM fixes (P1-2, P1-3, P1-5, P1-
         target.session_id,
       ]);
 
-      const stats = await purgeExpired(
-        store,
-        Date.now(),
-        { limit: 100, categories: ["messages"], retentionDays: { messages: 7 } },
-      );
+      const stats = await purgeExpired(store, Date.now(), {
+        limit: 100,
+        categories: ["messages"],
+        retentionDays: { messages: 7 },
+      });
       // Cold user messages compacted by compact projection ARE purged
       expect(stats.deleted.messages ?? 0).toBeGreaterThanOrEqual(1);
       // Critical: getResult() for turn 1 (un-materialized delivered row) MUST NOT break!
@@ -168,7 +168,16 @@ describe("Wave 2 storage, lifecycle, pipeline & LLM fixes (P1-2, P1-3, P1-5, P1-
     const child = await rt.port.createChild(makeDescriptor("wave2.agent@215", { auto_close: true }), {
       parent,
       actor: createTrustedActor("t1", "u1", parent.session_id),
-      callRef: { store_id: storeId, session_id: parent.session_id, id: 1, seq: 1, role: "assistant", tool_call_id: "tc1", send_index: 1, round_index: 0 },
+      callRef: {
+        store_id: storeId,
+        session_id: parent.session_id,
+        id: 1,
+        seq: 1,
+        role: "assistant",
+        tool_call_id: "tc1",
+        send_index: 1,
+        round_index: 0,
+      },
       toolCallId: "tc1",
       body: "child work",
     });
