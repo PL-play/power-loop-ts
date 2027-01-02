@@ -1354,12 +1354,16 @@ export class RuntimeInputStore {
       throw new RuntimeRequestError("deadline_expired");
     }
 
-    // Authorized deep-ancestor (grandparent+) slow write path: re-verify ancestry under lock.
+    // Authorized deep-ancestor (grandparent+) OR concurrent state-transition recovery
+    // (e.g. a closed revivable child reopened or capacity freed between the fast UPDATE and diag SELECT):
+    // re-verify authorization, lifecycle, deadline, and capacity under lock.
     const isDeepAncestor =
       options.actor.session_id !== null &&
       options.actor.session_id !== String(diag.session_id) &&
       options.actor.session_id !== String(diag.parent_session_id ?? "");
-    if (isDeepAncestor) {
+    const hasCapacity =
+      asInt(diag.pending_count) < limit && asInt(diag.pending_bytes) + v.contentBytes <= this.inboxByteLimit;
+    if (isDeepAncestor || hasCapacity) {
       try {
         return await this.db.transaction(async (tx) => {
           const locked = await lockSessionRow(tx, this.s, target.session_id);
@@ -1379,11 +1383,14 @@ export class RuntimeInputStore {
           }
           const newVer = asInt(locked.inbox_version) + 1;
           const flipQueued = String(locked.execution_state) === "idle" && v.wakeInt === 1;
+          const routeSetSql = replyRouteJson !== null ? "result_route_json=?," : "";
+          const routeParams = replyRouteJson !== null ? [replyRouteJson] : [];
           await tx.execute(
             `UPDATE ${this.s} SET inbox_version=?,wake_inbox_seq=wake_inbox_seq+?,` +
               "cancel_by=CASE WHEN ?=1 THEN NULL ELSE cancel_by END," +
               "wake_pending_count=wake_pending_count+?,pending_count=pending_count+1," +
               "pending_bytes=pending_bytes+?," +
+              routeSetSql +
               "execution_state=CASE WHEN ?=1 THEN 'queued' ELSE execution_state END," +
               `updated_at=${now} WHERE session_id=?`,
             [
@@ -1392,6 +1399,7 @@ export class RuntimeInputStore {
               flipQueued ? 1 : 0,
               v.wakeInt,
               v.contentBytes,
+              ...routeParams,
               flipQueued ? 1 : 0,
               target.session_id,
             ],
@@ -1409,8 +1417,8 @@ export class RuntimeInputStore {
               v.kind,
               v.priority,
               v.wakeInt,
-              options.replyToSessionId ?? null,
-              options.replyResultKind ?? null,
+              effReplyToSid,
+              effReplyKind,
               v.content,
               v.contentBytes,
               v.metaJson,
